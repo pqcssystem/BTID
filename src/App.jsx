@@ -1181,6 +1181,7 @@ function DataMasterView({ db, setDb, darkMode, currentUser }) {
   const [selectedProjectForBldg, setSelectedProjectForBldg] = useState('');
   const [buildingName, setBuildingName] = useState('');
   const [floorplanFiles, setFloorplanFiles] = useState([]);
+  const [editingBuildingId, setEditingBuildingId] = useState(null);
   const [isSaving, setIsSaving] = useState(false);
 
   const handleAddProject = async (e) => {
@@ -1232,20 +1233,53 @@ function DataMasterView({ db, setDb, darkMode, currentUser }) {
     setFloorplanFiles(prev => [...prev, ...processed]);
   };
 
+  const handleEditBuilding = (bldg) => {
+    setEditingBuildingId(bldg.id);
+    setSelectedProjectForBldg(String(bldg.project_id || ''));
+    setBuildingName(bldg.building_name || '');
+    setFloorplanFiles(Array.isArray(bldg.floorplans) ? [...bldg.floorplans] : []);
+  };
+
+  const handleCancelEditBuilding = () => {
+    setEditingBuildingId(null);
+    setSelectedProjectForBldg('');
+    setBuildingName('');
+    setFloorplanFiles([]);
+  };
+
+  const handleRemoveFloorplan = (fpId) => {
+    setFloorplanFiles(prev => prev.filter(f => String(f.id) !== String(fpId)));
+  };
+
   const handleAddBuilding = async (e) => {
     e.preventDefault();
     if (!selectedProjectForBldg || !buildingName.trim()) return;
     setIsSaving(true);
     try {
-      const res = await fetchSupabase('buildings', 'POST', {
+      const payload = {
         project_id: parseInt(selectedProjectForBldg),
         building_name: buildingName.trim(),
         floorplans: floorplanFiles
-      });
-      if (res && res[0]) {
-        setDb(prev => ({ ...prev, buildings: [...(prev.buildings || []), res[0]] }));
+      };
+
+      if (editingBuildingId) {
+        const res = await fetchSupabase(`buildings?id=eq.${editingBuildingId}`, 'PATCH', payload);
+        const updatedBuilding = (res && res[0]) ? res[0] : { id: editingBuildingId, ...payload };
+        setDb(prev => ({
+          ...prev,
+          buildings: (prev.buildings || []).map(b => String(b.id) === String(editingBuildingId) ? updatedBuilding : b)
+        }));
+        setEditingBuildingId(null);
+        setSelectedProjectForBldg('');
         setBuildingName('');
         setFloorplanFiles([]);
+      } else {
+        const res = await fetchSupabase('buildings', 'POST', payload);
+        if (res && res[0]) {
+          setDb(prev => ({ ...prev, buildings: [...(prev.buildings || []), res[0]] }));
+          setBuildingName('');
+          setFloorplanFiles([]);
+        }
       }
     } catch (err) {
       alert("Gagal menyimpan gedung/area: " + err.message);
@@ -1261,6 +1295,9 @@ function DataMasterView({ db, setDb, darkMode, currentUser }) {
         ...prev,
         buildings: (prev.buildings || []).filter(b => b.id !== id)
       }));
+      if (String(editingBuildingId) === String(id)) {
+        handleCancelEditBuilding();
+      }
     } catch (err) {
       alert("Gagal menghapus gedung: " + err.message);
     }
@@ -1269,22 +1306,24 @@ function DataMasterView({ db, setDb, darkMode, currentUser }) {
   return (
     <div className="space-y-6">
       <div className="bg-white dark:bg-slate-800 p-6 rounded-[2rem] border border-slate-200 dark:border-slate-700 shadow-sm">
-        <h2 className="text-2xl font-black text-slate-800 dark:text-white">Master Data Project & Buildings</h2>
-        <p className="text-xs font-medium text-slate-500 mt-1">Kelola daftar proyek, gedung/zona, dan unggah gambar denah (floorplan) untuk penitikan lokasi temuan.</p>
+        <h2 className="text-2xl font-black text-slate-800 dark:text-white">Master Data: Project & Buildings</h2>
+        <p className="text-xs font-medium text-slate-500 mt-1">Kelola daftar proyek, gedung/zona, serta unggah atau edit gambar denah (floorplan) untuk penitikan defect.</p>
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        {/* Form Tambah Project */}
+        {/* Form Tambah Proyek */}
         <div className="bg-white dark:bg-slate-800 p-6 rounded-[2rem] border border-slate-200 dark:border-slate-700 shadow-sm space-y-5">
-          <h3 className="text-lg font-black text-slate-800 dark:text-white flex items-center gap-2"><Building size={18} className="text-[#0F4C81]"/> Tambah Proyek Baru</h3>
+          <h3 className="text-lg font-black text-slate-800 dark:text-white flex items-center gap-2">
+            <Building size={18} className="text-[#0F4C81]"/> Tambah Proyek Baru
+          </h3>
           <form onSubmit={handleAddProject} className="space-y-4">
             <div>
               <label className="block text-xs font-bold uppercase text-slate-500 mb-1">Nama Proyek *</label>
-              <input type="text" required value={projectName} onChange={e => setProjectName(e.target.value)} placeholder="Contoh: Tower A Residence" className={`w-full p-3 rounded-xl border-2 text-sm font-medium outline-none ${darkMode ? 'bg-slate-900 border-slate-700 text-white' : 'bg-slate-50 border-slate-200'}`} />
+              <input type="text" required value={projectName} onChange={e => setProjectName(e.target.value)} placeholder="Contoh: Apartemen Tower A" className={`w-full p-3 rounded-xl border-2 text-sm font-medium outline-none ${darkMode ? 'bg-slate-900 border-slate-700 text-white' : 'bg-slate-50 border-slate-200'}`} />
             </div>
             <div>
               <label className="block text-xs font-bold uppercase text-slate-500 mb-1">Kode Proyek (Opsional)</label>
-              <input type="text" value={projectCode} onChange={e => setProjectCode(e.target.value)} placeholder="Contoh: PRJ-01" className={`w-full p-3 rounded-xl border-2 text-sm font-medium outline-none ${darkMode ? 'bg-slate-900 border-slate-700 text-white' : 'bg-slate-50 border-slate-200'}`} />
+              <input type="text" value={projectCode} onChange={e => setProjectCode(e.target.value)} placeholder="Contoh: PRJ-2026" className={`w-full p-3 rounded-xl border-2 text-sm font-medium outline-none ${darkMode ? 'bg-slate-900 border-slate-700 text-white' : 'bg-slate-50 border-slate-200'}`} />
             </div>
             <button type="submit" disabled={isSaving} className="w-full py-3 bg-[#0F4C81] hover:bg-blue-800 text-white rounded-xl font-bold text-sm flex items-center justify-center gap-2 transition-all">
               <Plus size={16}/> Simpan Proyek
@@ -1299,16 +1338,28 @@ function DataMasterView({ db, setDb, darkMode, currentUser }) {
                   <p className="text-[11px] font-semibold text-slate-400">{p.project_code}</p>
                 </div>
                 {currentUser?.role === 'Admin' && (
-                  <button onClick={() => handleDeleteProject(p.id)} className="p-2 text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-900/30 rounded-lg transition-colors"><Trash2 size={16}/></button>
+                  <button type="button" onClick={() => handleDeleteProject(p.id)} title="Hapus Proyek" className="p-2 text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-900/30 rounded-lg transition-colors">
+                    <Trash2 size={16}/>
+                  </button>
                 )}
               </div>
             ))}
           </div>
         </div>
 
-        {/* Form Tambah Building & Floorplan */}
+        {/* Form Tambah / Edit Building & Floorplan */}
         <div className="bg-white dark:bg-slate-800 p-6 rounded-[2rem] border border-slate-200 dark:border-slate-700 shadow-sm space-y-5">
-          <h3 className="text-lg font-black text-slate-800 dark:text-white flex items-center gap-2"><MapPin size={18} className="text-[#0F4C81]"/> Tambah Object / Building & Denah</h3>
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-lg font-black text-slate-800 dark:text-white flex items-center gap-2">
+              <MapPin size={18} className="text-[#0F4C81]"/>
+              {editingBuildingId ? 'Edit Object / Building & Denah' : 'Tambah Object / Building & Denah'}
+            </h3>
+            {editingBuildingId && (
+              <span className="px-2.5 py-1 rounded-full text-[10px] font-extrabold uppercase bg-amber-100 text-amber-700 dark:bg-amber-900/40 dark:text-amber-300">
+                Mode Edit
+              </span>
+            )}
+          </div>
           <form onSubmit={handleAddBuilding} className="space-y-4">
             <div>
               <label className="block text-xs font-bold uppercase text-slate-500 mb-1">Pilih Proyek *</label>
@@ -1324,27 +1375,73 @@ function DataMasterView({ db, setDb, darkMode, currentUser }) {
             <div>
               <label className="block text-xs font-bold uppercase text-slate-500 mb-1">Upload Denah / Floorplan (Gambar)</label>
               <label className="flex items-center justify-center gap-2 p-3 border-2 border-dashed border-slate-300 dark:border-slate-600 rounded-xl cursor-pointer hover:border-[#0F4C81] transition-colors text-xs font-bold text-slate-600 dark:text-slate-300">
-                <UploadCloud size={18}/> Pilih Gambar Denah ({floorplanFiles.length} terpilih)
-                <input type="file" accept="image/*" multiple onChange={handleFloorplanUpload} className="hidden" />
+                <UploadCloud size={18}/> {editingBuildingId ? 'Tambah Gambar Denah' : 'Pilih Gambar Denah'} ({floorplanFiles.length} tersimpan)
+                <input type="file" accept="image/*" multiple onChange={handleFloorplanUpload} onClick={e => { e.target.value = null; }} className="hidden" />
               </label>
+
+              {floorplanFiles.length > 0 && (
+                <div className="mt-3 space-y-2 max-h-40 overflow-y-auto">
+                  {floorplanFiles.map((fp, idx) => (
+                    <div key={fp.id || idx} className="flex items-center justify-between gap-2 p-2 rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-700">
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        {fp.image && (
+                          <img src={fp.image} alt={fp.name} className="w-10 h-10 rounded-lg object-cover border border-slate-200 dark:border-slate-700 shrink-0 bg-white" />
+                        )}
+                        <span className="text-xs font-semibold text-slate-700 dark:text-slate-200 truncate">{fp.name || `Denah ${idx + 1}`}</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveFloorplan(fp.id)}
+                        title="Hapus Denah"
+                        className="p-1.5 text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-900/30 rounded-lg transition-colors shrink-0"
+                      >
+                        <X size={15}/>
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
-            <button type="submit" disabled={isSaving} className="w-full py-3 bg-[#0F4C81] hover:bg-blue-800 text-white rounded-xl font-bold text-sm flex items-center justify-center gap-2 transition-all">
-              <Plus size={16}/> Simpan Building & Denah
-            </button>
+            <div className="flex gap-2">
+              {editingBuildingId && (
+                <button
+                  type="button"
+                  onClick={handleCancelEditBuilding}
+                  disabled={isSaving}
+                  className="px-4 py-3 bg-slate-100 hover:bg-slate-200 dark:bg-slate-700 dark:hover:bg-slate-600 text-slate-700 dark:text-white rounded-xl font-bold text-sm transition-all"
+                >
+                  Batal
+                </button>
+              )}
+              <button type="submit" disabled={isSaving} className={`flex-1 py-3 ${editingBuildingId ? 'bg-amber-600 hover:bg-amber-700' : 'bg-[#0F4C81] hover:bg-blue-800'} text-white rounded-xl font-bold text-sm flex items-center justify-center gap-2 transition-all`}>
+                {editingBuildingId ? <><Save size={16}/> Update Building & Denah</> : <><Plus size={16}/> Simpan Building & Denah</>}
+              </button>
+            </div>
           </form>
 
           <div className="pt-4 border-t border-slate-100 dark:border-slate-700 space-y-2 max-h-64 overflow-y-auto">
             {(db.buildings || []).map(b => {
               const proj = (db.projects || []).find(p => p.id === b.project_id);
+              const isEditingThis = String(editingBuildingId) === String(b.id);
               return (
-                <div key={b.id} className="flex items-center justify-between p-3 rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-700">
+                <div key={b.id} className={`flex items-center justify-between p-3 rounded-xl border transition-colors ${isEditingThis ? 'bg-amber-50/70 dark:bg-amber-900/20 border-amber-300 dark:border-amber-700' : 'bg-slate-50 dark:bg-slate-900/60 border-slate-200 dark:border-slate-700'}`}>
                   <div>
                     <p className="text-sm font-bold text-slate-800 dark:text-white">{b.building_name}</p>
                     <p className="text-[11px] font-semibold text-slate-400">{proj?.project_name || 'Unknown Project'} • {(b.floorplans || []).length} Denah</p>
                   </div>
-                  {currentUser?.role === 'Admin' && (
-                    <button onClick={() => handleDeleteBuilding(b.id)} className="p-2 text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-900/30 rounded-lg transition-colors"><Trash2 size={16}/></button>
-                  )}
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => handleEditBuilding(b)}
+                      title="Edit Building & Denah"
+                      className="p-2 text-amber-600 hover:bg-amber-50 dark:hover:bg-amber-900/30 rounded-lg transition-colors"
+                    >
+                      <Edit size={16}/>
+                    </button>
+                    {currentUser?.role === 'Admin' && (
+                      <button type="button" onClick={() => handleDeleteBuilding(b.id)} title="Hapus Building" className="p-2 text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-900/30 rounded-lg transition-colors"><Trash2 size={16}/></button>
+                    )}
+                  </div>
                 </div>
               );
             })}
