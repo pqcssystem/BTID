@@ -11,100 +11,62 @@ import { PieChart, Pie, Cell, BarChart, Bar, XAxis, YAxis, CartesianGrid, Toolti
 const SUPABASE_API_URL = 'https://arxgvczikhndgetkfdrv.supabase.co/rest/v1/';
 const SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_FvZweQRCtcfMzLF1wX0wvA_VSywcHGs';
 
-let isOfflineMode = false;
-
-const handleOfflineRequest = (endpoint, method, data) => {
-  const urlObj = new URL('http://dummy.com/' + endpoint);
-  const table = urlObj.pathname.substring(1);
-  const search = urlObj.search;
-  
-  let db = JSON.parse(localStorage.getItem('PQCS_LocalDB')) || {
-    inspectors: [{ id: 1, name: 'Administrator', initial: 'ADM', authority: 'Admin', password: 'admin' }],
-    projects: [], buildings: [], defects: [], actions: []
-  };
-
-  if (!db[table]) db[table] = [];
-
-  if (method === 'GET') {
-    let result = [...db[table]];
-    if (search.includes('name=eq.') && search.includes('password=eq.')) {
-       const nameMatch = search.match(/name=eq\.([^&]+)/);
-       const passMatch = search.match(/password=eq\.([^&]+)/);
-       if (nameMatch && passMatch) {
-           const n = decodeURIComponent(nameMatch[1]);
-           const p = decodeURIComponent(passMatch[1]);
-           result = result.filter(i => i.name === n && i.password === p);
-       }
-    }
-    return result;
-  }
-
-  if (method === 'POST') {
-    const newItem = { id: Date.now(), created_at: new Date().toISOString(), ...data };
-    db[table].push(newItem);
-    localStorage.setItem('PQCS_LocalDB', JSON.stringify(db));
-    return [newItem];
-  }
-
-  if (method === 'PATCH') {
-    const idMatch = search.match(/id=eq\.(\d+)/);
-    if (idMatch) {
-      const targetId = String(idMatch[1]);
-      let updatedItem = null;
-      db[table] = db[table].map(item => {
-        if (String(item.id) === targetId) {
-          updatedItem = { ...item, ...data };
-          return updatedItem;
-        }
-        return item;
-      });
-      localStorage.setItem('PQCS_LocalDB', JSON.stringify(db));
-      return updatedItem ? [updatedItem] : [];
-    }
-  }
-
-  if (method === 'DELETE') {
-    const idMatch = search.match(/id=eq\.(\d+)/);
-    const defectIdMatch = search.match(/defect_id=eq\.(\d+)/);
-    const projIdMatch = search.match(/project_id=eq\.(\d+)/);
-    
-    if (idMatch) {
-      db[table] = db[table].filter(item => String(item.id) !== String(idMatch[1]));
-    } else if (defectIdMatch) {
-      db[table] = db[table].filter(item => String(item.defect_id) !== String(defectIdMatch[1]));
-    } else if (projIdMatch) {
-      db[table] = db[table].filter(item => String(item.project_id) !== String(projIdMatch[1]));
-    }
-    localStorage.setItem('PQCS_LocalDB', JSON.stringify(db));
-    return [];
-  }
-  return null;
-};
-
-// --- API SUPABASE FETCH HELPER ---
+// --- API SUPABASE FETCH HELPER (PERMANENT DATABASE) ---
 const fetchSupabase = async (endpoint, method = 'GET', data = null) => {
-  if (isOfflineMode) return handleOfflineRequest(endpoint, method, data);
-
   const url = `${SUPABASE_API_URL}${endpoint}`;
-  const headers = { 'apikey': SUPABASE_PUBLISHABLE_KEY, 'Authorization': `Bearer ${SUPABASE_PUBLISHABLE_KEY}`, 'Content-Type': 'application/json' };
-  if (method === 'POST' || method === 'PATCH') headers['Prefer'] = 'return=representation';
-  
-  const config = { method, headers };
-  if (data) config.body = JSON.stringify(data);
+  const headers = {
+    'apikey': SUPABASE_PUBLISHABLE_KEY,
+    'Authorization': `Bearer ${SUPABASE_PUBLISHABLE_KEY}`,
+    'Content-Type': 'application/json'
+  };
+  if (method === 'POST' || method === 'PATCH') {
+    headers['Prefer'] = 'return=representation';
+  }
 
-  try {
+  let payload = data && typeof data === 'object' && !Array.isArray(data) ? { ...data } : data;
+  const maxRetries = (method === 'POST' || method === 'PATCH') && payload ? 8 : 1;
+
+  for (let attempt = 0; attempt < maxRetries; attempt++) {
+    const config = { method, headers };
+    if (payload !== null && payload !== undefined) {
+      config.body = JSON.stringify(payload);
+    }
+
     const response = await fetch(url, config);
     const text = await response.text();
     let parsedData = null;
-    if (text) { try { parsedData = JSON.parse(text); } catch(e) { parsedData = text; } }
-    if (!response.ok) throw new Error(parsedData?.message || parsedData?.error || text || response.statusText || 'Gagal terhubung ke database');
-    if (response.status === 204) return null; 
-    return parsedData;
-  } catch (error) {
-    console.warn("Supabase fetch failed, switching to offline local storage mode. Error:", error.message);
-    isOfflineMode = true;
-    return handleOfflineRequest(endpoint, method, data);
+    if (text) {
+      try { parsedData = JSON.parse(text); } catch (e) { parsedData = text; }
+    }
+
+    if (response.ok) {
+      if (response.status === 204) return null;
+      return parsedData;
+    }
+
+    const errMsg = parsedData?.message || parsedData?.error || (typeof parsedData === 'string' ? parsedData : '') || response.statusText || 'Gagal terhubung ke database Supabase';
+
+    // Jika ada kolom payload yang tidak ada di skema tabel Supabase (PGRST204), hapus kolom tsb dan kirim ulang agar data tetap tersimpan permanen
+    if ((method === 'POST' || method === 'PATCH') && payload && typeof payload === 'object') {
+      const missingColMatch = errMsg.match(/Could not find the '([^']+)' column/i)
+        || errMsg.match(/column "([^"]+)" of relation "[^"]+" does not exist/i);
+      if (missingColMatch && missingColMatch[1] && Object.prototype.hasOwnProperty.call(payload, missingColMatch[1])) {
+        console.warn(`Kolom '${missingColMatch[1]}' tidak ada di tabel Supabase, menyesuaikan payload dan mencoba ulang...`);
+        delete payload[missingColMatch[1]];
+        continue;
+      }
+
+      // Tangani error tipe data date jika nilai '-' dikirim ke kolom bertipe date
+      if (parsedData?.code === '22P02' && payload.action_date === '-') {
+        payload.action_date = null;
+        continue;
+      }
+    }
+
+    throw new Error(errMsg);
   }
+
+  throw new Error('Gagal menyimpan data ke database Supabase.');
 };
 
 // --- MOCK DATA & INITIAL STATE ---
@@ -230,6 +192,20 @@ export default function App() {
     if (darkMode) document.documentElement.classList.add('dark');
     else document.documentElement.classList.remove('dark');
   }, [darkMode]);
+
+  useEffect(() => {
+    if (!currentUser) return;
+    const role = currentUser.role || 'Guest';
+    const isRestricted =
+      role === 'Admin'
+        ? false
+        : role === 'Guest'
+        ? !['dashboard', 'report'].includes(activeMenu)
+        : ['data_awal', 'settings'].includes(activeMenu);
+    if (isRestricted) {
+      setActiveMenu('dashboard');
+    }
+  }, [currentUser, activeMenu]);
 
   const toggleTheme = () => setDarkMode(!darkMode);
   const handleLogin = (name, role, userId) => setCurrentUser({ name: name || 'Administrator', role: role || 'Admin', id: userId || 99 });
@@ -409,7 +385,13 @@ function Sidebar({ isOpen, setIsOpen, activeMenu, setActiveMenu, primaryColor, d
           <div className="text-[10px] font-black text-slate-400/80 uppercase tracking-widest mb-3 px-3">Menu Navigasi</div>
           <nav className="space-y-1.5">
             {menuItems.map(menu => {
-              const isDisabled = menu.id === 'settings' && currentUser?.role !== 'Admin';
+              const role = currentUser?.role || 'Guest';
+              const isDisabled =
+                role === 'Admin'
+                  ? false
+                  : role === 'Guest'
+                  ? !['dashboard', 'report'].includes(menu.id)
+                  : ['data_awal', 'settings'].includes(menu.id);
               const isActive = activeMenu === menu.id;
               return (
                 <button key={menu.id} disabled={isDisabled} onClick={() => { if(!isDisabled) { setActiveMenu(menu.id); if(window.innerWidth < 768) setIsOpen(false); } }} className={`w-full flex items-center justify-between px-4 py-3.5 rounded-xl transition-all duration-200 outline-none group ${isDisabled ? 'opacity-40 cursor-not-allowed' : isActive ? (darkMode ? 'bg-blue-900/30 text-blue-400 border border-blue-800/50 shadow-inner' : 'bg-white/15 text-white font-bold border border-white/10 shadow-inner') : (darkMode ? 'text-slate-400 hover:bg-slate-800 hover:text-slate-200' : 'text-blue-100/70 hover:bg-white/5 hover:text-white')}`}>
@@ -675,6 +657,116 @@ function DashboardView({ db, darkMode }) {
 // --- SHARED PRINT PREVIEW MODAL (NCR FORM & DEFECT FORM) ---
 function DocumentFormPreviewModal({ data, db, onClose }) {
   const [isExporting, setIsExporting] = useState(false);
+  const [enlargedFloorplanImage, setEnlargedFloorplanImage] = useState(null);
+
+  useEffect(() => {
+    setEnlargedFloorplanImage(null);
+    if (!data) return;
+
+    const bldg = (db.buildings || []).find(b => String(b.id) === String(data.building_id));
+    const fp = bldg && bldg.floorplans ? bldg.floorplans.find(f => String(f.id) === String(data.floorplan_id)) : null;
+    const baseImgSrc = fp?.image || null;
+    const markedImgSrc = data.floorplan_image || data.marked_floorplan_image || baseImgSrc;
+    if (!markedImgSrc) return;
+
+    const drawEnlargedDot = (sourceImg, xPercent, yPercent) => {
+      const canvas = document.createElement('canvas');
+      canvas.width = sourceImg.width;
+      canvas.height = sourceImg.height;
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(sourceImg, 0, 0);
+      const x = (xPercent / 100) * canvas.width;
+      const y = (yPercent / 100) * canvas.height;
+      // Perbesar radius titik lokasi defect 5 kali lipat dari ukuran standar
+      const radiusOuter = Math.max(canvas.width * 0.015, 12) * 5;
+      const radiusInner = Math.max(canvas.width * 0.010, 8) * 5;
+      ctx.beginPath();
+      ctx.arc(x, y, radiusOuter, 0, 2 * Math.PI);
+      ctx.fillStyle = 'white';
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(x, y, radiusInner, 0, 2 * Math.PI);
+      ctx.fillStyle = 'red';
+      ctx.fill();
+      setEnlargedFloorplanImage(canvas.toDataURL('image/jpeg', 0.85));
+    };
+
+    const rx = data.pin_x ?? data.pinX ?? data.x;
+    const ry = data.pin_y ?? data.pinY ?? data.y;
+    const px = rx !== undefined && rx !== null && rx !== '' ? Number(rx) : null;
+    const py = ry !== undefined && ry !== null && ry !== '' ? Number(ry) : null;
+
+    if (px !== null && py !== null && !Number.isNaN(px) && !Number.isNaN(py)) {
+      const img = new Image();
+      img.crossOrigin = 'Anonymous';
+      img.onload = () => drawEnlargedDot(img, px, py);
+      img.src = baseImgSrc || markedImgSrc;
+      return;
+    }
+
+    const markedImgEl = new Image();
+    markedImgEl.crossOrigin = 'Anonymous';
+    markedImgEl.onload = () => {
+      try {
+        const w = markedImgEl.width;
+        const h = markedImgEl.height;
+        const canvasM = document.createElement('canvas');
+        canvasM.width = w;
+        canvasM.height = h;
+        const ctxM = canvasM.getContext('2d');
+        ctxM.drawImage(markedImgEl, 0, 0);
+        const dataM = ctxM.getImageData(0, 0, w, h).data;
+
+        const detectAndDraw = (origImgEl = null, dataOrig = null) => {
+          let sumX = 0, sumY = 0, count = 0;
+          for (let y = 0; y < h; y += 2) {
+            for (let x = 0; x < w; x += 2) {
+              const idx = (y * w + x) * 4;
+              const r = dataM[idx], g = dataM[idx + 1], b = dataM[idx + 2];
+              const isRed = r > 180 && g < 85 && b < 85 && (r - g) > 100;
+              if (!isRed) continue;
+              if (dataOrig) {
+                const or = dataOrig[idx], og = dataOrig[idx + 1], ob = dataOrig[idx + 2];
+                if (Math.abs(r - or) < 40 && Math.abs(g - og) < 40 && Math.abs(b - ob) < 40) continue;
+              }
+              sumX += x;
+              sumY += y;
+              count++;
+            }
+          }
+          if (count > 0) {
+            const detX = ((sumX / count) / w) * 100;
+            const detY = ((sumY / count) / h) * 100;
+            drawEnlargedDot(origImgEl || markedImgEl, detX, detY);
+          }
+        };
+
+        if (baseImgSrc && baseImgSrc !== markedImgSrc) {
+          const origImgEl = new Image();
+          origImgEl.crossOrigin = 'Anonymous';
+          origImgEl.onload = () => {
+            try {
+              const canvasO = document.createElement('canvas');
+              canvasO.width = w;
+              canvasO.height = h;
+              const ctxO = canvasO.getContext('2d');
+              ctxO.drawImage(origImgEl, 0, 0, w, h);
+              detectAndDraw(origImgEl, ctxO.getImageData(0, 0, w, h).data);
+            } catch {
+              detectAndDraw(null, null);
+            }
+          };
+          origImgEl.onerror = () => detectAndDraw(null, null);
+          origImgEl.src = baseImgSrc;
+        } else {
+          detectAndDraw(null, null);
+        }
+      } catch (err) {
+        console.warn('Gagal memperbesar titik lokasi defect:', err);
+      }
+    };
+    markedImgEl.src = markedImgSrc;
+  }, [data, db.buildings]);
 
   if (!data) return null;
 
@@ -908,8 +1000,8 @@ function DocumentFormPreviewModal({ data, db, onClose }) {
                 <div style={{ border: `1.5px solid ${borderColor}`, display: 'flex', flexDirection: 'column', backgroundColor: '#FFFFFF' }}>
                   <div style={sectionBannerStyle}>DEFECT LOCATION</div>
                   <div style={{ flex: 1, padding: '6px', display: 'flex', alignItems: 'center', justifyContent: 'center', minHeight: '220px' }}>
-                    {floorplanImage ? (
-                      <img src={floorplanImage} alt="Defect Location" style={{ maxHeight: '225px', maxWidth: '100%', objectFit: 'contain' }} />
+                    {(enlargedFloorplanImage || floorplanImage) ? (
+                      <img src={enlargedFloorplanImage || floorplanImage} alt="Defect Location" style={{ maxHeight: '225px', maxWidth: '100%', objectFit: 'contain' }} />
                     ) : (
                       <span style={{ fontSize: '8.5pt', color: '#94A3B8' }}></span>
                     )}
@@ -1115,7 +1207,7 @@ function DocumentFormPreviewModal({ data, db, onClose }) {
                 <div style={{ border: `1.5px solid ${borderColor}`, display: 'flex', flexDirection: 'column', backgroundColor: '#FFFFFF' }}>
                   <div style={sectionBannerStyle}>DEFECT LOCATION</div>
                   <div style={{ flex: 1, padding: '6px', display: 'flex', alignItems: 'center', justifyContent: 'center', minHeight: '240px' }}>
-                    {floorplanImage ? <img src={floorplanImage} alt="Defect Location" style={{ maxHeight: '240px', maxWidth: '100%', objectFit: 'contain' }} /> : null}
+                    {(enlargedFloorplanImage || floorplanImage) ? <img src={enlargedFloorplanImage || floorplanImage} alt="Defect Location" style={{ maxHeight: '240px', maxWidth: '100%', objectFit: 'contain' }} /> : null}
                   </div>
                 </div>
               </div>
@@ -1225,7 +1317,7 @@ function DataMasterView({ db, setDb, darkMode, currentUser }) {
     for (let i = 0; i < files.length; i++) {
       const compressed = await compressImage(files[i]);
       processed.push({
-        id: `${Date.now()}_${i}`,
+        id: Date.now() + i,
         name: files[i].name,
         image: compressed
       });
@@ -2132,14 +2224,15 @@ function ActionDetailView({ defect, db, setDb, currentUser, darkMode, onBack }) 
         defect_photo: defectPhotos.slice(0, 2)
       };
 
-      await fetchSupabase(`defects?id=eq.${defect.id}`, 'PATCH', defectPatch);
+      const updatedDefectRes = await fetchSupabase(`defects?id=eq.${defect.id}`, 'PATCH', defectPatch);
+      const savedDefect = (updatedDefectRes && updatedDefectRes[0]) ? { ...defect, ...defectPatch, ...updatedDefectRes[0] } : { ...defect, ...defectPatch };
 
       const finalClosingInspectorId = closingInspectorId ? parseInt(closingInspectorId) : (currentUser?.id || 1);
 
       const actionPayload = {
         defect_id: defect.id,
         status,
-        action_date: status === 'Open' ? '-' : actionDate,
+        action_date: status === 'Open' ? null : actionDate,
         action_note: actionNote,
         action_photo: actionPhotos.slice(0, 2),
         inspector_edit: finalClosingInspectorId
@@ -2151,7 +2244,7 @@ function ActionDetailView({ defect, db, setDb, currentUser, darkMode, onBack }) 
         savedAction = (res && res[0]) ? res[0] : { ...latestAction, ...actionPayload };
         setDb(prev => ({
           ...prev,
-          defects: (prev.defects || []).map(d => d.id === defect.id ? { ...d, ...defectPatch } : d),
+          defects: (prev.defects || []).map(d => d.id === defect.id ? savedDefect : d),
           actions: (prev.actions || []).map(a => a.id === latestAction.id ? savedAction : a)
         }));
       } else {
@@ -2159,7 +2252,7 @@ function ActionDetailView({ defect, db, setDb, currentUser, darkMode, onBack }) 
         savedAction = (res && res[0]) ? res[0] : { id: Date.now(), ...actionPayload };
         setDb(prev => ({
           ...prev,
-          defects: (prev.defects || []).map(d => d.id === defect.id ? { ...d, ...defectPatch } : d),
+          defects: (prev.defects || []).map(d => d.id === defect.id ? savedDefect : d),
           actions: [...(prev.actions || []), savedAction]
         }));
       }
@@ -3122,43 +3215,84 @@ function ReportView({ db, darkMode }) {
 }
 
 // --- SETTINGS VIEW ---
-function SettingsView({ db, setDb, darkMode }) {
+function SettingsView({ db, setDb, darkMode, currentUser, setCurrentUser }) {
   const [name, setName] = useState('');
   const [initial, setInitial] = useState('');
-  const [authority, setAuthority] = useState('Inspector');
+  const [authority, setAuthority] = useState('User');
   const [password, setPassword] = useState('');
+  const [editingUserId, setEditingUserId] = useState(null);
+  const [errorMessage, setErrorMessage] = useState('');
   const [isSaving, setIsSaving] = useState(false);
+
+  const handleEditUser = (ins) => {
+    setErrorMessage('');
+    setEditingUserId(ins.id);
+    setName(ins.name || '');
+    setInitial(ins.initial || '');
+    const validRoles = ['Admin', 'User', 'Guest'];
+    setAuthority(validRoles.includes(ins.authority) ? ins.authority : 'User');
+    setPassword(ins.password || '');
+  };
+
+  const handleCancelEditUser = () => {
+    setErrorMessage('');
+    setEditingUserId(null);
+    setName('');
+    setInitial('');
+    setAuthority('User');
+    setPassword('');
+  };
 
   const handleAddUser = async (e) => {
     e.preventDefault();
     if (!name.trim() || !password.trim()) return;
+    setErrorMessage('');
     setIsSaving(true);
     try {
-      const res = await fetchSupabase('inspectors', 'POST', {
+      const payload = {
         name: name.trim(),
         initial: initial.trim() || name.trim().slice(0, 3).toUpperCase(),
         authority,
         password: password.trim()
-      });
-      if (res && res[0]) {
-        setDb(prev => ({ ...prev, inspectors: [...(prev.inspectors || []), res[0]] }));
-        setName('');
-        setInitial('');
-        setPassword('');
+      };
+
+      if (editingUserId) {
+        const res = await fetchSupabase(`inspectors?id=eq.${editingUserId}`, 'PATCH', payload);
+        const updatedUser = (res && res[0]) ? res[0] : { id: editingUserId, ...payload };
+        setDb(prev => ({
+          ...prev,
+          inspectors: (prev.inspectors || []).map(i => String(i.id) === String(editingUserId) ? updatedUser : i)
+        }));
+        if (currentUser && setCurrentUser && String(currentUser.id) === String(editingUserId)) {
+          setCurrentUser(prev => ({ ...prev, name: updatedUser.name, role: updatedUser.authority || prev.role }));
+        }
+        handleCancelEditUser();
+      } else {
+        const res = await fetchSupabase('inspectors', 'POST', payload);
+        if (res && res[0]) {
+          setDb(prev => ({ ...prev, inspectors: [...(prev.inspectors || []), res[0]] }));
+          setName('');
+          setInitial('');
+          setPassword('');
+        }
       }
     } catch (err) {
-      alert("Gagal menambah user: " + err.message);
+      setErrorMessage((editingUserId ? "Gagal memperbarui user: " : "Gagal menambah user: ") + err.message);
     } finally {
       setIsSaving(false);
     }
   };
 
   const handleDeleteUser = async (id) => {
+    setErrorMessage('');
     try {
       await fetchSupabase(`inspectors?id=eq.${id}`, 'DELETE');
       setDb(prev => ({ ...prev, inspectors: (prev.inspectors || []).filter(i => i.id !== id) }));
+      if (String(editingUserId) === String(id)) {
+        handleCancelEditUser();
+      }
     } catch (err) {
-      alert("Gagal menghapus user: " + err.message);
+      setErrorMessage("Gagal menghapus user: " + err.message);
     }
   };
 
@@ -3169,9 +3303,24 @@ function SettingsView({ db, setDb, darkMode }) {
         <p className="text-xs font-medium text-slate-500 mt-1">Kelola akun inspector dan hak akses administrator sistem PQCS.</p>
       </div>
 
+      {errorMessage && (
+        <div className="p-4 rounded-2xl bg-rose-50 dark:bg-rose-900/30 border border-rose-200 dark:border-rose-800 text-rose-600 dark:text-rose-300 text-xs font-bold">
+          {errorMessage}
+        </div>
+      )}
+
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         <div className="bg-white dark:bg-slate-800 p-6 rounded-[2rem] border border-slate-200 dark:border-slate-700 shadow-sm space-y-4">
-          <h3 className="text-lg font-black text-slate-800 dark:text-white flex items-center gap-2"><Users size={18} className="text-[#0F4C81]"/> Tambah Akun User</h3>
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-lg font-black text-slate-800 dark:text-white flex items-center gap-2">
+              <Users size={18} className="text-[#0F4C81]"/> {editingUserId ? 'Edit Akun User' : 'Tambah Akun User'}
+            </h3>
+            {editingUserId && (
+              <span className="px-2.5 py-1 rounded-full text-[10px] font-extrabold uppercase bg-amber-100 text-amber-700 dark:bg-amber-900/40 dark:text-amber-300">
+                Mode Edit
+              </span>
+            )}
+          </div>
           <form onSubmit={handleAddUser} className="space-y-4">
             <div>
               <label className="block text-xs font-bold uppercase text-slate-500 mb-1">Nama Lengkap *</label>
@@ -3186,7 +3335,8 @@ function SettingsView({ db, setDb, darkMode }) {
                 <label className="block text-xs font-bold uppercase text-slate-500 mb-1">Role / Hak Akses</label>
                 <select value={authority} onChange={e => setAuthority(e.target.value)} className={`w-full p-3 rounded-xl border-2 text-sm font-medium outline-none ${darkMode ? 'bg-slate-900 border-slate-700 text-white' : 'bg-slate-50 border-slate-200'}`}>
                   <option value="Admin">Admin</option>
-                  <option value="Inspector">Inspector</option>
+                  <option value="User">User</option>
+                  <option value="Guest">Guest</option>
                 </select>
               </div>
             </div>
@@ -3194,24 +3344,46 @@ function SettingsView({ db, setDb, darkMode }) {
               <label className="block text-xs font-bold uppercase text-slate-500 mb-1">Password *</label>
               <input type="text" required value={password} onChange={e => setPassword(e.target.value)} className={`w-full p-3 rounded-xl border-2 text-sm font-medium outline-none ${darkMode ? 'bg-slate-900 border-slate-700 text-white' : 'bg-slate-50 border-slate-200'}`} />
             </div>
-            <button type="submit" disabled={isSaving} className="w-full py-3 bg-[#0F4C81] hover:bg-blue-800 text-white rounded-xl font-bold text-sm flex items-center justify-center gap-2">
-              <Plus size={16}/> Tambah User
-            </button>
+            <div className="flex gap-2">
+              {editingUserId && (
+                <button
+                  type="button"
+                  onClick={handleCancelEditUser}
+                  disabled={isSaving}
+                  className="px-4 py-3 bg-slate-100 hover:bg-slate-200 dark:bg-slate-700 dark:hover:bg-slate-600 text-slate-700 dark:text-white rounded-xl font-bold text-sm transition-all"
+                >
+                  Batal
+                </button>
+              )}
+              <button type="submit" disabled={isSaving} className={`flex-1 py-3 ${editingUserId ? 'bg-amber-600 hover:bg-amber-700' : 'bg-[#0F4C81] hover:bg-blue-800'} text-white rounded-xl font-bold text-sm flex items-center justify-center gap-2 transition-all`}>
+                {editingUserId ? <><Save size={16}/> Update User</> : <><Plus size={16}/> Tambah User</>}
+              </button>
+            </div>
           </form>
         </div>
 
         <div className="bg-white dark:bg-slate-800 p-6 rounded-[2rem] border border-slate-200 dark:border-slate-700 shadow-sm space-y-3">
           <h3 className="text-lg font-black text-slate-800 dark:text-white">Daftar User Terdaftar</h3>
           <div className="space-y-2 max-h-80 overflow-y-auto">
-            {(db.inspectors || []).map(ins => (
-              <div key={ins.id} className="flex items-center justify-between p-3 rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-700">
-                <div>
-                  <p className="text-sm font-bold text-slate-800 dark:text-white">{ins.name} <span className="text-xs text-slate-400">({ins.initial})</span></p>
-                  <p className="text-[11px] font-semibold text-[#0F4C81] dark:text-blue-400">{ins.authority}</p>
+            {(db.inspectors || []).map(ins => {
+              const isEditingThis = String(editingUserId) === String(ins.id);
+              return (
+                <div key={ins.id} className={`flex items-center justify-between p-3 rounded-xl border transition-colors ${isEditingThis ? 'bg-amber-50/70 dark:bg-amber-900/20 border-amber-300 dark:border-amber-700' : 'bg-slate-50 dark:bg-slate-900/60 border-slate-200 dark:border-slate-700'}`}>
+                  <div>
+                    <p className="text-sm font-bold text-slate-800 dark:text-white">{ins.name} <span className="text-xs text-slate-400">({ins.initial})</span></p>
+                    <p className="text-[11px] font-semibold text-[#0F4C81] dark:text-blue-400">{ins.authority}</p>
+                  </div>
+                  <div className="flex items-center gap-1">
+                    <button type="button" onClick={() => handleEditUser(ins)} title="Edit User" className="p-2 text-amber-600 hover:bg-amber-50 dark:hover:bg-amber-900/30 rounded-lg transition-colors">
+                      <Edit size={16}/>
+                    </button>
+                    <button type="button" onClick={() => handleDeleteUser(ins.id)} title="Hapus User" className="p-2 text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-900/30 rounded-lg transition-colors">
+                      <Trash2 size={16}/>
+                    </button>
+                  </div>
                 </div>
-                <button onClick={() => handleDeleteUser(ins.id)} className="p-2 text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-900/30 rounded-lg"><Trash2 size={16}/></button>
-              </div>
-            ))}
+              );
+            })}
           </div>
         </div>
       </div>
