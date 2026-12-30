@@ -3,7 +3,7 @@ import {
   Home, Settings, Database, AlertCircle, Wrench, FileText, 
   Menu, X, Moon, Sun, Plus, Search, MapPin, Camera, Save, 
   Trash2, Edit, CheckCircle, Clock, Download, Printer, Users, Building, LogOut, UploadCloud,
-  Eye, EyeOff, ChevronRight, Loader2
+  Eye, EyeOff, ChevronRight, ChevronDown, Loader2, User, Lock, LogIn, ShieldCheck
 } from 'lucide-react';
 import { PieChart, Pie, Cell, BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip as RechartsTooltip, Legend, ResponsiveContainer } from 'recharts';
 
@@ -14,25 +14,48 @@ const SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_FvZweQRCtcfMzLF1wX0wvA_VSywcHGs
 // --- API SUPABASE FETCH HELPER (PERMANENT DATABASE) ---
 const fetchSupabase = async (endpoint, method = 'GET', data = null) => {
   const url = `${SUPABASE_API_URL}${endpoint}`;
-  const headers = {
-    'apikey': SUPABASE_PUBLISHABLE_KEY,
-    'Authorization': `Bearer ${SUPABASE_PUBLISHABLE_KEY}`,
-    'Content-Type': 'application/json'
+  const isLegacyJwt = SUPABASE_PUBLISHABLE_KEY.startsWith('eyJ');
+
+  const buildHeaders = (withBearer = isLegacyJwt) => {
+    const h = {
+      'apikey': SUPABASE_PUBLISHABLE_KEY,
+      'Accept': 'application/json'
+    };
+    // Kunci baru sb_publishable_* bukan JWT sehingga dikirim melalui header apikey saja
+    if (withBearer) {
+      h['Authorization'] = `Bearer ${SUPABASE_PUBLISHABLE_KEY}`;
+    }
+    if (method === 'POST' || method === 'PATCH') {
+      h['Content-Type'] = 'application/json';
+      h['Prefer'] = 'return=representation';
+    }
+    return h;
   };
-  if (method === 'POST' || method === 'PATCH') {
-    headers['Prefer'] = 'return=representation';
-  }
 
   let payload = data && typeof data === 'object' && !Array.isArray(data) ? { ...data } : data;
-  const maxRetries = (method === 'POST' || method === 'PATCH') && payload ? 8 : 1;
+  let useBearer = isLegacyJwt;
+  let retriedAuth = false;
+  const maxRetries = (method === 'POST' || method === 'PATCH') && payload ? 8 : 2;
 
   for (let attempt = 0; attempt < maxRetries; attempt++) {
-    const config = { method, headers };
-    if (payload !== null && payload !== undefined) {
+    const config = {
+      method,
+      headers: buildHeaders(useBearer),
+      cache: 'no-store'
+    };
+    if ((method === 'POST' || method === 'PATCH') && payload !== null && payload !== undefined) {
       config.body = JSON.stringify(payload);
     }
 
     const response = await fetch(url, config);
+
+    // Fallback otomatis jika gateway mengharapkan mode header Authorization sebaliknya
+    if (response.status === 401 && !retriedAuth) {
+      retriedAuth = true;
+      useBearer = !useBearer;
+      continue;
+    }
+
     const text = await response.text();
     let parsedData = null;
     if (text) {
@@ -174,14 +197,22 @@ export default function App() {
     const loadDB = async () => {
       setIsLoading(true);
       try {
-        const inspectors = (await fetchSupabase('inspectors?select=*')) || [];
-        const projects = (await fetchSupabase('projects?select=*')) || [];
-        const buildings = (await fetchSupabase('buildings?select=*')) || [];
-        const defects = (await fetchSupabase('defects?select=*')) || [];
-        const actions = (await fetchSupabase('actions?select=*')) || [];
-        setDb({ inspectors, projects, buildings, defects, actions });
+        const [inspectors, projects, buildings, defects, actions] = await Promise.all([
+          fetchSupabase('inspectors?select=*&order=id.asc'),
+          fetchSupabase('projects?select=*&order=id.asc'),
+          fetchSupabase('buildings?select=*&order=id.asc'),
+          fetchSupabase('defects?select=*&order=id.asc'),
+          fetchSupabase('actions?select=*&order=id.asc')
+        ]);
+        setDb({
+          inspectors: inspectors || [],
+          projects: projects || [],
+          buildings: buildings || [],
+          defects: defects || [],
+          actions: actions || []
+        });
       } catch (error) {
-        alert("Gagal memuat data awal dari Supabase. Pastikan RLS telah di-disable pada tabel!\n\nError: " + error.message);
+        console.error('Gagal memuat data dari Supabase:', error);
       } finally { setIsLoading(false); }
     };
     if (currentUser) loadDB();
@@ -264,13 +295,17 @@ function LoginView({ onLogin, darkMode, toggleTheme }) {
   const [rememberMe, setRememberMe] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
   const [isAuthenticating, setIsAuthenticating] = useState(false);
+  const [loginError, setLoginError] = useState('');
 
   useEffect(() => {
     const fetchInspectors = async () => {
       try {
-        const result = await fetchSupabase('inspectors?select=id,name');
+        const result = await fetchSupabase('inspectors?select=id,name&order=id.asc');
         if (result && Array.isArray(result)) setInspectorsList(result);
-      } catch (err) { console.error(err); }
+      } catch (err) {
+        console.error('Gagal memuat daftar inspector dari Supabase:', err);
+        setLoginError('Gagal terhubung ke database Supabase: ' + err.message);
+      }
     };
     fetchInspectors();
   }, []);
@@ -305,7 +340,11 @@ function LoginView({ onLogin, darkMode, toggleTheme }) {
 
   const handleSubmit = async (e) => {
     e.preventDefault();
-    if (!username.trim() || !password.trim()) { alert("Nama User dan Password wajib diisi!"); return; }
+    setLoginError('');
+    if (!username.trim() || !password.trim()) {
+      setLoginError('Nama User dan Password wajib diisi!');
+      return;
+    }
     setIsAuthenticating(true);
     try {
       const queryUrl = `inspectors?select=*&name=eq.${encodeURIComponent(username)}&password=eq.${encodeURIComponent(password)}`;
@@ -316,337 +355,627 @@ function LoginView({ onLogin, darkMode, toggleTheme }) {
         else localStorage.removeItem('HQCS_SavedUser');
         sessionStorage.setItem('HQCS_TempAuth', JSON.stringify({ username, password }));
         onLogin(user.name, user.authority || 'Admin', user.id);
-      } else { alert("Gagal Login: Nama User atau Password tidak cocok pada database!"); }
-    } catch(err) { alert("Gagal menghubungi database!"); } 
-    finally { setIsAuthenticating(false); }
+      } else {
+        setLoginError('Gagal Login: Nama User atau Password tidak cocok pada database!');
+      }
+    } catch(err) {
+      setLoginError('Gagal menghubungi database!');
+    } finally {
+      setIsAuthenticating(false);
+    }
   };
 
   return (
-    <div className={`min-h-screen flex items-center justify-center ${darkMode ? 'bg-slate-900 text-white' : 'bg-slate-50 text-slate-900'} bg-[radial-gradient(ellipse_at_top_right,_var(--tw-gradient-stops))] ${darkMode ? 'from-slate-800 via-slate-900 to-black' : 'from-blue-50 via-slate-50 to-slate-100'}`}>
-      <div className="absolute top-6 right-6">
-        <button onClick={toggleTheme} className="p-3 rounded-full hover:bg-white/20 dark:hover:bg-black/20 backdrop-blur-sm transition-all shadow-sm"><Sun size={20} className={darkMode ? 'text-slate-300' : 'text-slate-600'} /></button>
+    <div className="min-h-screen relative flex items-center justify-center p-4 sm:p-6 overflow-hidden bg-gradient-to-br from-[#3b82d6] via-[#8bb9ef] to-[#d9e9fc]">
+      {/* Latar Belakang Atmosfer Konstruksi & Langit Biru */}
+      <div className="pointer-events-none absolute inset-0 overflow-hidden">
+        <div className="absolute -top-24 -left-24 w-96 h-96 rounded-full bg-[#0a46a8]/40 blur-3xl" />
+        <div className="absolute top-1/4 -right-24 w-[28rem] h-[28rem] rounded-full bg-[#1e5cb3]/30 blur-3xl" />
+        <div className="absolute -bottom-24 left-1/3 w-96 h-96 rounded-full bg-white/40 blur-3xl" />
+        <svg className="absolute inset-0 w-full h-full opacity-20" viewBox="0 0 1440 900" preserveAspectRatio="xMidYMid slice">
+          <defs>
+            <linearGradient id="bgSkyline" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stopColor="#0f3d85" stopOpacity="0.5" />
+              <stop offset="100%" stopColor="#0a2759" stopOpacity="0.1" />
+            </linearGradient>
+          </defs>
+          {/* Garis diagonal biru dekoratif kiri atas */}
+          <polygon points="0,0 440,0 160,520 0,520" fill="#0b46a3" opacity="0.35" />
+          <polygon points="220,0 320,0 80,460 0,460" fill="#2575e8" opacity="0.28" />
+          {/* Siluet gedung & crane samar di belakang */}
+          <g fill="url(#bgSkyline)">
+            <rect x="60" y="340" width="90" height="560" />
+            <rect x="170" y="280" width="110" height="620" />
+            <rect x="1080" y="240" width="180" height="660" />
+            <rect x="1280" y="320" width="120" height="580" />
+          </g>
+          <g stroke="#0f3d85" strokeWidth="5" opacity="0.35" fill="none">
+            <line x1="1220" y1="110" x2="1220" y2="450" />
+            <line x1="940" y1="150" x2="1360" y2="125" />
+            <line x1="1220" y1="110" x2="1000" y2="148" />
+            <line x1="1220" y1="110" x2="1340" y2="126" />
+          </g>
+        </svg>
       </div>
-      <div className={`w-full max-w-[420px] p-8 md:p-10 rounded-[2rem] shadow-2xl ${darkMode ? 'bg-slate-800/90 border border-slate-700/50' : 'bg-white/90 border border-white'} backdrop-blur-xl animate-in zoom-in-95 duration-500`}>
-        <div className="text-center mb-10">
-          <div className="inline-flex items-center justify-center w-20 h-20 rounded-2xl bg-gradient-to-br from-[#0F4C81] to-[#1e6baf] text-white mb-6 shadow-lg shadow-blue-900/20 ring-4 ring-white dark:ring-slate-800 transform rotate-3"><Building size={36} className="-rotate-3"/></div>
-          <h1 className="text-3xl font-black tracking-tight text-slate-800 dark:text-white mb-2">Welcome to PQCS</h1>
-          <p className="text-sm font-medium text-slate-500 dark:text-slate-400">Project Quality Control System</p>
-        </div>
-        <form onSubmit={handleSubmit} className="space-y-6">
-          <div className="space-y-1.5">
-            <label className="block text-sm font-bold text-slate-700 dark:text-slate-300 pl-1">Nama User</label>
-            <select className={`w-full p-3.5 rounded-xl border-2 focus:ring-4 focus:ring-[#0F4C81]/20 focus:border-[#0F4C81] outline-none transition-all cursor-pointer font-medium appearance-none ${darkMode ? 'bg-slate-900/50 border-slate-700 text-white' : 'bg-slate-50 border-slate-200 text-slate-800'}`} value={username} onChange={(e) => setUsername(e.target.value)}>
-              <option value="" disabled>-- Pilih Akun Inspector --</option>
-              {inspectorsList.map(ins => <option key={ins.id} value={ins.name}>{ins.name}</option>)}
-            </select>
-          </div>
-          <div className="space-y-1.5">
-            <label className="block text-sm font-bold text-slate-700 dark:text-slate-300 pl-1">Password</label>
-            <div className="relative group">
-              <input type={showPassword ? "text" : "password"} className={`w-full p-3.5 rounded-xl border-2 focus:ring-4 focus:ring-[#0F4C81]/20 focus:border-[#0F4C81] outline-none transition-all font-medium ${darkMode ? 'bg-slate-900/50 border-slate-700 text-white placeholder-slate-500' : 'bg-slate-50 border-slate-200 text-slate-800 placeholder-slate-400'}`} placeholder="Masukkan sandi..." value={password} onChange={(e) => setPassword(e.target.value)} />
-              <button type="button" onClick={() => setShowPassword(!showPassword)} className="absolute right-4 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 transition-colors outline-none">{showPassword ? <EyeOff size={18} /> : <Eye size={18} />}</button>
+
+      {/* Tombol Tema di Pojok Kanan Atas */}
+      <div className="absolute top-5 right-5 z-20">
+        <button
+          type="button"
+          onClick={toggleTheme}
+          title={darkMode ? 'Mode Terang' : 'Mode Gelap'}
+          className="p-2.5 rounded-full bg-white/30 hover:bg-white/50 text-white backdrop-blur-md border border-white/40 transition-all shadow-sm"
+        >
+          {darkMode ? <Sun size={18} /> : <Moon size={18} />}
+        </button>
+      </div>
+
+      {/* Kartu Utama Login PQCS */}
+      <div className={`relative z-10 w-full max-w-[440px] rounded-[2rem] overflow-hidden shadow-[0_24px_70px_rgba(8,42,107,0.35)] border-2 border-white/80 ${darkMode ? 'bg-slate-900' : 'bg-white'} animate-in zoom-in-95 duration-500`}>
+        {/* HERO HEADER BANNER */}
+        <div className="relative h-[270px] overflow-hidden bg-gradient-to-br from-[#073688] via-[#1262d4] to-[#2e85ef] flex flex-col items-center justify-center px-6 pt-6 pb-10">
+          {/* Dekorasi Diagonal, Siluet Gedung, Crane & Helm Putih */}
+          <svg className="absolute inset-0 w-full h-full pointer-events-none" viewBox="0 0 440 270" preserveAspectRatio="xMidYMid slice">
+            <defs>
+              <linearGradient id="heroSky" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0%" stopColor="#083b96" />
+                <stop offset="55%" stopColor="#1b74e4" />
+                <stop offset="100%" stopColor="#6eb4f7" />
+              </linearGradient>
+              <linearGradient id="craneGold" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stopColor="#f8c146" />
+                <stop offset="100%" stopColor="#c48216" />
+              </linearGradient>
+              <linearGradient id="whiteHelmet" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0%" stopColor="#ffffff" />
+                <stop offset="65%" stopColor="#e2eaf6" />
+                <stop offset="100%" stopColor="#9fb7d8" />
+              </linearGradient>
+              <linearGradient id="heroBottomFade" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stopColor="#062c70" stopOpacity="0" />
+                <stop offset="100%" stopColor="#052a6e" stopOpacity="0.85" />
+              </linearGradient>
+            </defs>
+
+            <rect width="440" height="270" fill="url(#heroSky)" />
+
+            {/* Pita Diagonal Biru Tua di Kiri Atas */}
+            <polygon points="0,0 135,0 45,155 0,155" fill="#063487" opacity="0.85" />
+            <polygon points="105,0 160,0 60,175 20,175" fill="#237bf0" opacity="0.45" />
+
+            {/* Siluet Skyline Kota di Kejauhan */}
+            <g fill="#0c449e" opacity="0.32">
+              <rect x="65" y="135" width="22" height="100" />
+              <rect x="92" y="115" width="28" height="120" />
+              <rect x="125" y="140" width="20" height="95" />
+              <rect x="150" y="128" width="24" height="107" />
+              <rect x="275" y="120" width="32" height="115" />
+              <rect x="312" y="102" width="44" height="133" />
+            </g>
+
+            {/* Gedung Konstruksi & Tower Crane di Sisi Kanan */}
+            <g opacity="0.65">
+              {/* Tower Crane */}
+              <g stroke="url(#craneGold)" strokeWidth="2.2" fill="none">
+                <line x1="395" y1="18" x2="395" y2="195" strokeWidth="4" />
+                <line x1="388" y1="22" x2="402" y2="22" />
+                <line x1="280" y1="54" x2="435" y2="30" strokeWidth="3.5" />
+                <line x1="395" y1="18" x2="295" y2="51" strokeWidth="1.5" />
+                <line x1="395" y1="18" x2="432" y2="30" strokeWidth="1.5" />
+                <line x1="305" y1="50" x2="305" y2="95" strokeWidth="1.2" stroke="#dce9fa" />
+              </g>
+              {/* Rangka Gedung Bertingkat */}
+              <rect x="310" y="118" width="130" height="120" fill="#2b456b" opacity="0.55" />
+              <g stroke="#dce8f8" strokeWidth="2" opacity="0.55">
+                <line x1="310" y1="142" x2="440" y2="142" />
+                <line x1="310" y1="166" x2="440" y2="166" />
+                <line x1="310" y1="190" x2="440" y2="190" />
+                <line x1="335" y1="118" x2="335" y2="230" />
+                <line x1="365" y1="118" x2="365" y2="230" />
+                <line x1="395" y1="118" x2="395" y2="230" />
+              </g>
+            </g>
+
+            {/* Helm Proyek Putih di Sisi Kiri */}
+            <g transform="translate(-26, 98)">
+              <ellipse cx="64" cy="112" rx="74" ry="14" fill="#062255" opacity="0.45" />
+              <path d="M12,96 C12,34 45,10 80,12 C112,14 130,45 130,96 Z" fill="url(#whiteHelmet)" />
+              <path d="M46,16 C64,12 86,28 96,94" stroke="#ffffff" strokeWidth="6" fill="none" opacity="0.7" />
+              <path d="M2,94 Q74,88 144,104 Q146,112 134,113 Q68,108 6,105 Z" fill="#f1f6fc" stroke="#b9cce6" strokeWidth="1.5" />
+            </g>
+
+            {/* Gradasi Gelap Bawah agar Teks PQCS & Subtitle Kontras */}
+            <rect y="140" width="440" height="130" fill="url(#heroBottomFade)" />
+          </svg>
+
+          {/* Logo App Badge PQCS */}
+          <div className="relative z-10 flex flex-col items-center">
+            <div className="w-[82px] h-[82px] rounded-[1.35rem] bg-gradient-to-br from-[#2d89ff] via-[#1259d4] to-[#083086] p-1.5 shadow-[0_12px_28px_rgba(4,24,74,0.55)] border-2 border-white/75 flex items-center justify-center mb-3">
+              <svg viewBox="0 0 80 80" className="w-full h-full drop-shadow-md">
+                <defs>
+                  <linearGradient id="logoBuilding" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stopColor="#ffffff" />
+                    <stop offset="100%" stopColor="#cbdcf7" />
+                  </linearGradient>
+                  <linearGradient id="logoHat" x1="0" y1="0" x2="1" y2="1">
+                    <stop offset="0%" stopColor="#ffe066" />
+                    <stop offset="55%" stopColor="#ffb703" />
+                    <stop offset="100%" stopColor="#d97706" />
+                  </linearGradient>
+                  <linearGradient id="logoSwoosh" x1="0" y1="1" x2="1" y2="0">
+                    <stop offset="0%" stopColor="#e2e8f0" />
+                    <stop offset="50%" stopColor="#ffffff" />
+                    <stop offset="100%" stopColor="#94a3b8" />
+                  </linearGradient>
+                </defs>
+                {/* Gedung Kiri */}
+                <path d="M18,52 L18,28 L30,22 L30,52 Z" fill="url(#logoBuilding)" />
+                <rect x="21" y="31" width="5" height="3.5" rx="0.8" fill="#1259d4" />
+                <rect x="21" y="38" width="5" height="3.5" rx="0.8" fill="#1259d4" />
+                {/* Gedung Tengah Tinggi */}
+                <path d="M32,50 L32,16 L44,12 L44,50 Z" fill="url(#logoBuilding)" />
+                <path d="M44,12 L52,18 L52,48 L44,50 Z" fill="#dbeafe" />
+                <rect x="46" y="21" width="3.5" height="4" rx="0.6" fill="#1259d4" />
+                <rect x="46" y="28" width="3.5" height="4" rx="0.6" fill="#1259d4" />
+                {/* Swoosh Metalik Melengkung */}
+                <path d="M10,64 Q36,36 72,32 Q42,42 15,67 Z" fill="url(#logoSwoosh)" />
+                {/* Helm Proyek Kuning */}
+                <g transform="translate(33, 34)">
+                  <path d="M5,23 C5,10 14,3 23,3 C32,3 39,10 39,23 Z" fill="url(#logoHat)" stroke="#b45309" strokeWidth="1" />
+                  <path d="M19,4 L24,4 L26,20 L18,20 Z" fill="#fef08a" opacity="0.65" />
+                  <path d="M2,23 Q22,20 43,24 Q43,28 38,28 Q20,27 3,26 Z" fill="#f59e0b" stroke="#92400e" strokeWidth="0.9" />
+                </g>
+              </svg>
+            </div>
+
+            {/* Teks Besar PQCS */}
+            <h1
+              className="text-[40px] leading-none font-black tracking-[0.06em] text-transparent bg-clip-text bg-gradient-to-b from-white via-[#eef5ff] to-[#bfd4f2]"
+              style={{ filter: 'drop-shadow(0 3px 6px rgba(5,25,68,0.65))' }}
+            >
+              PQCS
+            </h1>
+
+            {/* Subtitle dengan garis kiri kanan */}
+            <div className="flex items-center gap-3 mt-2 w-full justify-center">
+              <span className="h-[1px] w-9 bg-gradient-to-r from-transparent to-white/75" />
+              <p className="text-[13.5px] font-semibold tracking-wide text-white drop-shadow">
+                Project Quality Control System
+              </p>
+              <span className="h-[1px] w-9 bg-gradient-to-l from-transparent to-white/75" />
             </div>
           </div>
-          
-          <div className="flex items-center gap-3 pt-2 pl-1">
-            <div className="relative flex items-start"><div className="flex items-center h-5"><input type="checkbox" id="rememberMe" checked={rememberMe} onChange={(e) => setRememberMe(e.target.checked)} className="w-4 h-4 text-[#0F4C81] bg-slate-100 border-slate-300 rounded focus:ring-[#0F4C81] dark:focus:ring-[#0F4C81] dark:ring-offset-slate-800 focus:ring-2 dark:bg-slate-700 dark:border-slate-600 transition-all cursor-pointer" /></div></div>
-            <label htmlFor="rememberMe" className="text-sm font-medium text-slate-600 dark:text-slate-300 cursor-pointer select-none">Ingat saya di perangkat ini</label>
-          </div>
 
-          <button type="submit" disabled={isAuthenticating} className="w-full py-4 px-4 mt-4 bg-gradient-to-r from-[#0F4C81] to-[#165a99] hover:from-[#0c3d68] hover:to-[#11497c] text-white rounded-xl transition-all shadow-lg shadow-blue-900/30 font-bold text-base disabled:opacity-70 disabled:cursor-not-allowed transform active:scale-[0.98]">
-            {isAuthenticating ? <span className="flex items-center justify-center gap-2"><Loader2 className="animate-spin" size={18}/> Authenticating...</span> : 'Masuk ke Sistem'}
-          </button>
-        </form>
+          {/* Gelombang Pemisah Halus ke Form Putih */}
+          <svg
+            className="absolute bottom-0 left-0 w-full h-11 pointer-events-none"
+            viewBox="0 0 440 48"
+            preserveAspectRatio="none"
+          >
+            <path d="M0,26 C110,2 240,44 440,12 L440,48 L0,48 Z" fill={darkMode ? '#1e293b' : '#dceaff'} opacity="0.65" />
+            <path d="M0,34 C135,6 280,46 440,22 L440,48 L0,48 Z" fill={darkMode ? '#0f172a' : '#ffffff'} />
+          </svg>
+        </div>
+
+        {/* FORM LOGIN */}
+        <div className={`relative z-10 px-7 sm:px-9 pt-5 pb-6 ${darkMode ? 'bg-slate-900' : 'bg-white'}`}>
+          {loginError && (
+            <div className="mb-4 px-3.5 py-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 text-rose-600 dark:text-rose-300 text-xs font-bold flex items-center gap-2">
+              <AlertCircle size={15} className="shrink-0" />
+              <span>{loginError}</span>
+            </div>
+          )}
+
+          <form onSubmit={handleSubmit} className="space-y-5">
+            {/* Nama User */}
+            <div className="space-y-2">
+              <label className={`flex items-center gap-2 text-sm font-extrabold ${darkMode ? 'text-slate-200' : 'text-[#1e293b]'}`}>
+                <User size={16} className="text-[#0e52c4] fill-[#0e52c4]" />
+                <span>Nama User</span>
+              </label>
+              <div className="relative">
+                <User size={17} className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400" />
+                <select
+                  className={`w-full pl-10 pr-10 py-3.5 rounded-xl border focus:ring-4 focus:ring-[#0e52c4]/20 focus:border-[#0e52c4] outline-none transition-all cursor-pointer text-sm font-medium appearance-none shadow-[inset_0_1px_2px_rgba(15,23,42,0.04)] ${
+                    darkMode
+                      ? 'bg-slate-800 border-slate-700 text-white'
+                      : 'bg-[#f4f8ff] border-[#c7dbf6] text-slate-700'
+                  }`}
+                  value={username}
+                  onChange={(e) => { setUsername(e.target.value); setLoginError(''); }}
+                >
+                  <option value="" disabled>-- Pilih Akun Inspector --</option>
+                  {inspectorsList.map(ins => (
+                    <option key={ins.id} value={ins.name}>{ins.name}</option>
+                  ))}
+                </select>
+                <ChevronDown size={18} className="pointer-events-none absolute right-3.5 top-1/2 -translate-y-1/2 text-slate-500" />
+              </div>
+            </div>
+
+            {/* Password */}
+            <div className="space-y-2">
+              <label className={`flex items-center gap-2 text-sm font-extrabold ${darkMode ? 'text-slate-200' : 'text-[#1e293b]'}`}>
+                <Lock size={15} className="text-[#0e52c4] fill-[#0e52c4]" />
+                <span>Password</span>
+              </label>
+              <div className="relative">
+                <input
+                  type={showPassword ? 'text' : 'password'}
+                  className={`w-full pl-4 pr-11 py-3.5 rounded-xl border focus:ring-4 focus:ring-[#0e52c4]/20 focus:border-[#0e52c4] outline-none transition-all text-sm font-medium shadow-[inset_0_1px_2px_rgba(15,23,42,0.04)] ${
+                    darkMode
+                      ? 'bg-slate-800 border-slate-700 text-white placeholder-slate-500'
+                      : 'bg-[#f4f8ff] border-[#c7dbf6] text-slate-800 placeholder-slate-400'
+                  }`}
+                  placeholder="Masukkan sandi..."
+                  value={password}
+                  onChange={(e) => { setPassword(e.target.value); setLoginError(''); }}
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword(!showPassword)}
+                  className="absolute right-3.5 top-1/2 -translate-y-1/2 text-slate-500 hover:text-[#0e52c4] transition-colors outline-none"
+                >
+                  {showPassword ? <Eye size={18} /> : <EyeOff size={18} />}
+                </button>
+              </div>
+            </div>
+
+            {/* Remember Me */}
+            <div className="flex items-center gap-2.5 pt-0.5">
+              <input
+                type="checkbox"
+                id="rememberMe"
+                checked={rememberMe}
+                onChange={(e) => setRememberMe(e.target.checked)}
+                className="w-4 h-4 rounded accent-[#0e52c4] border-slate-300 cursor-pointer"
+              />
+              <label htmlFor="rememberMe" className={`text-sm font-medium cursor-pointer select-none ${darkMode ? 'text-slate-300' : 'text-slate-700'}`}>
+                Ingat saya di perangkat ini
+              </label>
+            </div>
+
+            {/* Tombol Masuk ke Sistem */}
+            <button
+              type="submit"
+              disabled={isAuthenticating}
+              className="relative w-full py-3.5 px-5 mt-1 bg-gradient-to-b from-[#1764e0] via-[#0c4bc0] to-[#06328a] hover:from-[#1b6ef2] hover:to-[#083ba0] text-white rounded-xl transition-all shadow-[0_10px_22px_rgba(12,75,192,0.42)] font-bold text-[15px] disabled:opacity-70 disabled:cursor-not-allowed transform active:scale-[0.98] flex items-center justify-center"
+            >
+              {isAuthenticating ? (
+                <span className="flex items-center justify-center gap-2">
+                  <Loader2 className="animate-spin" size={18} /> Authenticating...
+                </span>
+              ) : (
+                <span className="flex items-center justify-center w-full">
+                  <span className="flex items-center justify-center gap-2.5">
+                    <LogIn size={18} />
+                    <span>Masuk ke Sistem</span>
+                  </span>
+                  <ChevronRight size={18} className="absolute right-4 opacity-90" />
+                </span>
+              )}
+            </button>
+          </form>
+        </div>
+
+        {/* FOOTER TAGLINE & DEKORASI SKYLINE BAWAH */}
+        <div className={`relative pt-1 pb-11 text-center overflow-hidden ${darkMode ? 'bg-slate-900' : 'bg-white'}`}>
+          <div className="relative z-10 flex items-center justify-center gap-3 px-10 mb-1.5">
+            <span className={`h-[1px] flex-1 ${darkMode ? 'bg-slate-700' : 'bg-slate-200'}`} />
+            <ShieldCheck size={17} className="text-[#0c4bc0] fill-[#0c4bc0]/15 shrink-0" />
+            <span className={`h-[1px] flex-1 ${darkMode ? 'bg-slate-700' : 'bg-slate-200'}`} />
+          </div>
+          <p className={`relative z-10 text-xs font-semibold tracking-wide ${darkMode ? 'text-slate-400' : 'text-slate-500'}`}>
+            Quality Today, Better Tomorrow
+          </p>
+
+          {/* Siluet Skyline & Pita Biru-Kuning di Dasar Kartu */}
+          <svg
+            className="absolute bottom-0 left-0 w-full h-16 pointer-events-none"
+            viewBox="0 0 440 64"
+            preserveAspectRatio="none"
+          >
+            {/* Gelombang biru muda halus */}
+            <path d="M0,36 Q150,52 310,36 T440,12 L440,64 L0,64 Z" fill={darkMode ? '#1e3a5f' : '#dbeafe'} opacity="0.7" />
+            {/* Siluet gedung & crane samar */}
+            <g fill={darkMode ? '#334155' : '#93b7e8'} opacity="0.55">
+              <rect x="195" y="42" width="10" height="22" />
+              <rect x="210" y="34" width="14" height="30" />
+              <rect x="232" y="44" width="12" height="20" />
+              <rect x="280" y="28" width="14" height="36" />
+              <rect x="300" y="36" width="18" height="28" />
+              <rect x="345" y="30" width="16" height="34" />
+              <rect x="366" y="22" width="14" height="42" />
+            </g>
+            {/* Crane mini */}
+            <g stroke={darkMode ? '#64748b' : '#6b9be0'} strokeWidth="1.4" opacity="0.7">
+              <line x1="316" y1="16" x2="316" y2="52" />
+              <line x1="292" y1="20" x2="338" y2="18" />
+            </g>
+            {/* Pita Kuning-Oranye Kiri Bawah */}
+            <path d="M0,38 Q85,56 195,64 L0,64 Z" fill="#f5b027" />
+            {/* Pita Biru Tua Kiri & Kanan Bawah */}
+            <path d="M0,45 Q75,60 170,64 L0,64 Z" fill="#063487" />
+            <path d="M275,64 Q365,58 440,30 L440,64 Z" fill="#063487" />
+          </svg>
+        </div>
       </div>
     </div>
   );
 }
 
-// --- SIDEBAR COMPONENT ---
+// --- SIDEBAR NAVIGATION COMPONENT ---
 function Sidebar({ isOpen, setIsOpen, activeMenu, setActiveMenu, primaryColor, darkMode, currentUser }) {
+  const role = currentUser?.role || 'Guest';
+
+  const isMenuDisabled = (menuId) => {
+    if (role === 'Admin') return false;
+    if (role === 'Guest') return !['dashboard', 'report'].includes(menuId);
+    // Role User
+    return ['data_awal', 'settings'].includes(menuId);
+  };
+
   const menuItems = [
-    { id: 'dashboard', label: 'Dashboard Overview', icon: Home },
+    { id: 'dashboard', label: 'Dashboard', icon: Home },
     { id: 'data_awal', label: 'Project & Buildings', icon: Database },
     { id: 'input_defect', label: 'Input Defect Baru', icon: AlertCircle },
     { id: 'action', label: 'Action & Perbaikan', icon: Wrench },
     { id: 'report', label: 'Report', icon: FileText },
-    { id: 'settings', label: 'Pengaturan Sistem', icon: Settings },
+    { id: 'settings', label: 'Pengaturan Sistem', icon: Settings }
   ];
 
   return (
     <>
-      {isOpen && <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-20 md:hidden print:hidden transition-opacity" onClick={() => setIsOpen(false)} />}
-      <div className={`fixed md:static inset-y-0 left-0 z-30 w-[260px] ${darkMode ? 'bg-slate-900 border-slate-800' : 'bg-[#0b3a63] text-white'} border-r transition-transform duration-300 transform ${isOpen ? 'translate-x-0' : '-translate-x-full md:translate-x-0'} print:hidden flex flex-col shadow-2xl md:shadow-none`}>
-        <div className={`h-[72px] shrink-0 flex items-center px-6 border-b ${darkMode ? 'border-slate-800' : 'border-blue-900/50'}`}>
-          <div className="flex items-center gap-3 text-white"><div className="bg-white/10 p-2 rounded-lg backdrop-blur-md border border-white/10"><Building size={20} className={darkMode ? 'text-blue-400' : 'text-white'}/></div><span className="text-xl font-black tracking-widest bg-clip-text text-transparent bg-gradient-to-r from-white to-blue-200">PQCS</span></div>
-          <button onClick={() => setIsOpen(false)} className="ml-auto text-slate-400 hover:text-white md:hidden p-2 rounded-lg hover:bg-white/10 transition-colors"><X size={20}/></button>
+      {isOpen && (
+        <div
+          onClick={() => setIsOpen(false)}
+          className="fixed inset-0 bg-slate-900/50 backdrop-blur-xs z-20 md:hidden print:hidden"
+        />
+      )}
+      <aside
+        className={`fixed md:static inset-y-0 left-0 z-30 w-64 shrink-0 flex flex-col border-r transition-transform duration-300 print:hidden ${
+          isOpen ? 'translate-x-0' : '-translate-x-full md:translate-x-0'
+        } ${darkMode ? 'bg-slate-800 border-slate-700 text-slate-100' : 'bg-white border-slate-200 text-slate-800'}`}
+      >
+        <div className={`p-5 ${primaryColor} text-white flex items-center justify-between shadow-sm`}>
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-xl bg-white/15 border border-white/25 flex items-center justify-center shadow-inner">
+              <Building size={20} />
+            </div>
+            <div>
+              <h2 className="text-lg font-black tracking-wide leading-none">PQCS</h2>
+              <p className="text-[10px] font-medium text-blue-100 mt-1">Quality Control System</p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setIsOpen(false)}
+            className="p-1.5 rounded-lg hover:bg-white/15 md:hidden"
+          >
+            <X size={18} />
+          </button>
         </div>
-        <div className="flex-1 overflow-y-auto p-4 py-6 scrollbar-hide">
-          <div className="text-[10px] font-black text-slate-400/80 uppercase tracking-widest mb-3 px-3">Menu Navigasi</div>
-          <nav className="space-y-1.5">
-            {menuItems.map(menu => {
-              const role = currentUser?.role || 'Guest';
-              const isDisabled =
-                role === 'Admin'
-                  ? false
-                  : role === 'Guest'
-                  ? !['dashboard', 'report'].includes(menu.id)
-                  : ['data_awal', 'settings'].includes(menu.id);
-              const isActive = activeMenu === menu.id;
-              return (
-                <button key={menu.id} disabled={isDisabled} onClick={() => { if(!isDisabled) { setActiveMenu(menu.id); if(window.innerWidth < 768) setIsOpen(false); } }} className={`w-full flex items-center justify-between px-4 py-3.5 rounded-xl transition-all duration-200 outline-none group ${isDisabled ? 'opacity-40 cursor-not-allowed' : isActive ? (darkMode ? 'bg-blue-900/30 text-blue-400 border border-blue-800/50 shadow-inner' : 'bg-white/15 text-white font-bold border border-white/10 shadow-inner') : (darkMode ? 'text-slate-400 hover:bg-slate-800 hover:text-slate-200' : 'text-blue-100/70 hover:bg-white/5 hover:text-white')}`}>
-                  <div className="flex items-center gap-3.5"><menu.icon size={18} className={`transition-transform duration-300 ${isActive ? 'scale-110' : 'group-hover:scale-110'}`} /><span className={`text-sm tracking-wide ${isActive ? 'font-bold' : 'font-medium'}`}>{menu.label}</span></div>
-                  {isActive && <ChevronRight size={14} className="opacity-50" />}
-                </button>
-              );
-            })}
-          </nav>
+
+        <nav className="flex-1 p-4 space-y-1.5 overflow-y-auto">
+          {menuItems.map((item) => {
+            const IconComp = item.icon;
+            const disabled = isMenuDisabled(item.id);
+            const active = activeMenu === item.id;
+
+            return (
+              <button
+                key={item.id}
+                type="button"
+                disabled={disabled}
+                onClick={() => {
+                  if (!disabled) {
+                    setActiveMenu(item.id);
+                    if (window.innerWidth < 768) setIsOpen(false);
+                  }
+                }}
+                className={`w-full flex items-center justify-between px-4 py-3 rounded-xl text-sm font-bold transition-all ${
+                  disabled
+                    ? 'opacity-40 cursor-not-allowed text-slate-400 dark:text-slate-500'
+                    : active
+                    ? `${primaryColor} text-white shadow-md`
+                    : darkMode
+                    ? 'text-slate-300 hover:bg-slate-700/70'
+                    : 'text-slate-600 hover:bg-slate-100'
+                }`}
+              >
+                <span className="flex items-center gap-3">
+                  <IconComp size={18} />
+                  <span>{item.label}</span>
+                </span>
+                {disabled && <Lock size={14} className="opacity-70" />}
+              </button>
+            );
+          })}
+        </nav>
+
+        <div className="p-4 border-t border-slate-200 dark:border-slate-700 text-center">
+          <p className="text-[11px] font-semibold text-slate-400">Quality Today, Better Tomorrow</p>
         </div>
-        <div className={`p-4 border-t ${darkMode ? 'border-slate-800' : 'border-blue-900/50'} text-center shrink-0`}><p className={`text-[10px] font-medium tracking-wider ${darkMode ? 'text-slate-500' : 'text-blue-200/50'}`}>© 2026 PQCS Enterprise</p></div>
-      </div>
+      </aside>
     </>
   );
 }
 
-// --- DASHBOARD VIEW ---
-function DashboardView({ db, darkMode }) {
-  const [selectedProjectId, setSelectedProjectId] = useState('ALL');
-  const [isExportingPDF, setIsExportingPDF] = useState(false);
+// --- DASHBOARD VIEW COMPONENT ---
+function DashboardView({ db, primaryColor, darkMode }) {
+  const [selectedProject, setSelectedProject] = useState('ALL');
 
-  const filteredDefects = selectedProjectId === 'ALL' 
-    ? (db.defects || []) 
-    : (db.defects || []).filter(d => {
-        const bldg = (db.buildings || []).find(b => b.id === d.building_id);
-        return bldg && bldg.project_id === parseInt(selectedProjectId);
-      });
+  const enrichedDefects = (db.defects || []).map((d) => {
+    const bldg = (db.buildings || []).find((b) => String(b.id) === String(d.building_id));
+    const proj = bldg ? (db.projects || []).find((p) => String(p.id) === String(bldg.project_id)) : null;
+    const acts = (db.actions || []).filter((a) => String(a.defect_id) === String(d.id));
+    const lastAct = acts.length > 0 ? acts[acts.length - 1] : null;
+    return {
+      ...d,
+      project_id: proj?.id || null,
+      project_name: proj?.project_name || '-',
+      building_name: bldg?.building_name || '-',
+      current_status: lastAct ? lastAct.status : 'Open'
+    };
+  });
 
-  const validDefectIds = filteredDefects.map(d => d.id);
-  const filteredActions = (db.actions || []).filter(a => validDefectIds.includes(a.defect_id));
+  const filtered = enrichedDefects.filter((item) =>
+    selectedProject === 'ALL' ? true : String(item.project_id) === String(selectedProject)
+  );
 
-  const total = filteredDefects.length;
-  const inProgressRaw = filteredActions.filter(a => a.status === 'Proses Perbaikan').map(a => a.defect_id);
-  const closedRaw = filteredActions.filter(a => a.status === 'Close').map(a => a.defect_id);
-  
-  const uniqueClosed = [...new Set(closedRaw)].length;
-  const uniqueInProgress = [...new Set(inProgressRaw)].filter(id => ![...new Set(closedRaw)].includes(id)).length;
-  const actualOpen = total - uniqueInProgress - uniqueClosed;
-
-  const stats = [
-    { label: 'Total Defect Terdata', value: total, color: 'from-blue-500 to-blue-600', shadow: 'shadow-blue-500/20', icon: AlertCircle, bgIcon: 'bg-blue-100 text-blue-600' },
-    { label: 'Status Open', value: actualOpen, color: 'from-rose-500 to-rose-600', shadow: 'shadow-rose-500/20', icon: AlertCircle, bgIcon: 'bg-rose-100 text-rose-600' },
-    { label: 'Proses Perbaikan', value: uniqueInProgress, color: 'from-amber-400 to-amber-500', shadow: 'shadow-amber-500/20', icon: Clock, bgIcon: 'bg-amber-100 text-amber-600' },
-    { label: 'Selesai (Closed)', value: uniqueClosed, color: 'from-emerald-400 to-emerald-500', shadow: 'shadow-emerald-500/20', icon: CheckCircle, bgIcon: 'bg-emerald-100 text-emerald-600' },
-  ];
-
-  const getDefectStatus = (defectId) => {
-    const actions = filteredActions.filter(a => a.defect_id === defectId);
-    if(actions.length === 0) return 'Open';
-    return actions[actions.length - 1].status;
-  };
-
-  const categories = { 'Minor': 0, 'Major': 0, 'Hard (NCR)': 0 };
-  let slaOnTime = 0; let slaLate = 0;
-  const disciplineSla = {};
-  
-  const disciplines = filteredDefects.reduce((acc, curr) => { 
-    if (!acc[curr.discipline]) { acc[curr.discipline] = { name: curr.discipline, total: 0, open: 0, in_progress: 0, close: 0 }; disciplineSla[curr.discipline] = { name: curr.discipline, onTime: 0, late: 0 }; }
-    acc[curr.discipline].total += 1;
-    if(curr.defect_category) categories[curr.defect_category] = (categories[curr.defect_category] || 0) + 1;
-    const status = getDefectStatus(curr.id);
-    if (status === 'Open') acc[curr.discipline].open += 1; else if (status === 'Proses Perbaikan') acc[curr.discipline].in_progress += 1; else if (status === 'Close') acc[curr.discipline].close += 1;
-    
-    const actions = filteredActions.filter(a => a.defect_id === curr.id);
-    const lastActionDate = actions.length > 0 ? actions[actions.length - 1].action_date : '-';
-    const slaInfo = calculateSlaStatus(curr.defect_date, curr.sla_days, lastActionDate);
-    if (slaInfo.isLate) { slaLate++; disciplineSla[curr.discipline].late++; } else { slaOnTime++; disciplineSla[curr.discipline].onTime++; }
-    return acc; 
-  }, {});
-
-  const discArray = Object.values(disciplines).sort((a, b) => b.total - a.total);
-  const slaDiscArray = Object.values(disciplineSla).sort((a, b) => (b.onTime + b.late) - (a.onTime + a.late));
+  const totalCount = filtered.length;
+  const openCount = filtered.filter((d) => d.current_status === 'Open').length;
+  const prosesCount = filtered.filter((d) => d.current_status === 'Proses Perbaikan').length;
+  const closeCount = filtered.filter((d) => d.current_status === 'Close').length;
+  const ncrCount = filtered.filter((d) => d.defect_category === 'Hard (NCR)').length;
 
   const statusChartData = [
-    { name: 'Open', value: actualOpen, color: '#f43f5e' },
-    { name: 'Proses Perbaikan', value: uniqueInProgress, color: '#f59e0b' },
-    { name: 'Selesai (Closed)', value: uniqueClosed, color: '#10b981' },
-  ];
+    { name: 'Open', value: openCount, color: '#EF4444' },
+    { name: 'Proses Perbaikan', value: prosesCount, color: '#F59E0B' },
+    { name: 'Close', value: closeCount, color: '#10B981' }
+  ].filter((item) => item.value > 0);
 
-  const slaChartData = [
-    { name: 'On Time', value: slaOnTime, color: '#10b981' },
-    { name: 'Overdue (Terlambat)', value: slaLate, color: '#f43f5e' },
-  ];
-
-  const selectedProjectName = selectedProjectId === 'ALL' ? 'SELURUH PROYEK' : (db.projects || []).find(p => p.id === parseInt(selectedProjectId))?.project_name;
-
-  const handlePrint = () => {
-    setIsExportingPDF(true);
-    setTimeout(() => {
-      const element = document.getElementById('dashboard-printable-area');
-      const opt = {
-        margin: [4, 4, 4, 4],
-        filename: `Dashboard_PQCS_${selectedProjectName?.replace(/\s+/g, '_') || 'ALL'}_${new Date().toISOString().slice(0,10)}.pdf`,
-        image: { type: 'jpeg', quality: 0.98 },
-        html2canvas: { scale: 2, useCORS: true, width: 1122, windowWidth: 1122 },
-        jsPDF: { unit: 'mm', format: 'a4', orientation: 'landscape' }
-      };
-      const execute = (h2p) => h2p().set(opt).from(element).save().then(() => setIsExportingPDF(false));
-      if (window.html2pdf) {
-        execute(window.html2pdf);
-      } else {
-        const script = document.createElement('script');
-        script.src = 'https://cdnjs.cloudflare.com/ajax/libs/html2pdf.js/0.10.1/html2pdf.bundle.min.js';
-        script.onload = () => execute(window.html2pdf);
-        document.head.appendChild(script);
-      }
-    }, 450);
-  };
+  const disciplineCounts = {};
+  filtered.forEach((d) => {
+    const key = d.discipline || 'Lainnya';
+    if (!disciplineCounts[key]) {
+      disciplineCounts[key] = { name: key, Open: 0, Proses: 0, Close: 0 };
+    }
+    if (d.current_status === 'Close') disciplineCounts[key].Close += 1;
+    else if (d.current_status === 'Proses Perbaikan') disciplineCounts[key].Proses += 1;
+    else disciplineCounts[key].Open += 1;
+  });
+  const disciplineChartData = Object.values(disciplineCounts);
 
   return (
-    <div
-      id="dashboard-printable-area"
-      style={isExportingPDF ? { width: '1122px', height: '775px', overflow: 'hidden', backgroundColor: '#ffffff', padding: '12px 16px', boxSizing: 'border-box' } : undefined}
-      className={isExportingPDF ? 'flex flex-col justify-between text-slate-900' : 'space-y-6'}
-    >
-      <div className={`bg-white dark:bg-slate-800 ${isExportingPDF ? 'p-3 rounded-xl border border-slate-300' : 'p-6 rounded-[2rem] shadow-sm border border-slate-200 dark:border-slate-700'} flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3`}>
+    <div className="space-y-6">
+      <div className="bg-white dark:bg-slate-800 p-6 rounded-[2rem] border border-slate-200 dark:border-slate-700 shadow-sm flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
         <div>
-          <h2 className={`${isExportingPDF ? 'text-lg' : 'text-2xl'} font-black tracking-tight text-slate-800 dark:text-white`}>
-            DASHBOARD OVERVIEW — PROJECT QUALITY CONTROL SYSTEM
-          </h2>
-          <p className="text-xs font-medium text-slate-500 mt-0.5">
-            Proyek: <span className="font-bold text-[#0F4C81] dark:text-blue-400">{selectedProjectName}</span> • Tanggal Cetak: {new Date().toLocaleDateString('id-ID')}
-          </p>
+          <h2 className={`text-2xl font-black ${primaryColor} dark:text-blue-400`}>Dashboard Quality Control</h2>
+          <p className="text-xs font-medium text-slate-500 mt-1">Ringkasan status temuan defect, perbaikan, dan NCR proyek secara real-time.</p>
         </div>
-        {!isExportingPDF && (
-          <div className="flex flex-wrap items-center gap-3 w-full sm:w-auto print:hidden">
-            <select
-              value={selectedProjectId}
-              onChange={(e) => setSelectedProjectId(e.target.value)}
-              className={`px-4 py-2.5 rounded-xl border-2 text-sm font-bold outline-none transition-all ${darkMode ? 'bg-slate-900 border-slate-700 text-white' : 'bg-slate-50 border-slate-200 text-slate-800'}`}
-            >
-              <option value="ALL">Seluruh Proyek ({(db.projects || []).length})</option>
-              {(db.projects || []).map(p => (
-                <option key={p.id} value={p.id}>{p.project_name}</option>
-              ))}
-            </select>
-            <button
-              onClick={handlePrint}
-              disabled={isExportingPDF}
-              className="px-4 py-2.5 bg-[#0F4C81] hover:bg-blue-800 text-white rounded-xl text-xs font-bold uppercase tracking-wider flex items-center gap-2 shadow-sm transition-all disabled:opacity-60"
-            >
-              <Printer size={16} /> Print Dashboard
-            </button>
-          </div>
-        )}
+        <select
+          value={selectedProject}
+          onChange={(e) => setSelectedProject(e.target.value)}
+          className={`px-4 py-2.5 rounded-xl border-2 text-xs font-bold outline-none cursor-pointer ${
+            darkMode ? 'bg-slate-900 border-slate-700 text-white' : 'bg-slate-50 border-slate-200 text-slate-700'
+          }`}
+        >
+          <option value="ALL">Semua Proyek</option>
+          {(db.projects || []).map((p) => (
+            <option key={p.id} value={p.id}>{p.project_name}</option>
+          ))}
+        </select>
       </div>
 
-      {/* KPI Cards */}
-      <div className={`grid ${isExportingPDF ? 'grid-cols-4 gap-3' : 'grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5'}`}>
-        {stats.map((s, idx) => (
-          <div key={idx} className={`bg-white dark:bg-slate-800 ${isExportingPDF ? 'p-3 rounded-xl border border-slate-300' : `p-6 rounded-[1.75rem] border border-slate-200 dark:border-slate-700 shadow-lg ${s.shadow}`} flex items-center justify-between`}>
-            <div>
-              <p className="text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-0.5">{s.label}</p>
-              <p className={`${isExportingPDF ? 'text-2xl' : 'text-3xl'} font-black text-slate-800 dark:text-white`}>{s.value}</p>
-            </div>
-            <div className={`${isExportingPDF ? 'w-9 h-9 rounded-xl' : 'w-12 h-12 rounded-2xl'} flex items-center justify-center ${s.bgIcon}`}>
-              <s.icon size={isExportingPDF ? 18 : 24} />
-            </div>
+      {/* KPI Summary Cards */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
+        <div className="bg-white dark:bg-slate-800 p-5 rounded-2xl border border-slate-200 dark:border-slate-700 shadow-sm flex items-center justify-between">
+          <div>
+            <p className="text-[11px] font-extrabold uppercase tracking-wider text-slate-400">Total Defect</p>
+            <p className="text-3xl font-black text-[#0F4C81] dark:text-blue-400 mt-1">{totalCount}</p>
           </div>
-        ))}
+          <div className="w-11 h-11 rounded-xl bg-blue-50 dark:bg-blue-900/40 text-[#0F4C81] dark:text-blue-400 flex items-center justify-center">
+            <FileText size={20} />
+          </div>
+        </div>
+
+        <div className="bg-white dark:bg-slate-800 p-5 rounded-2xl border border-slate-200 dark:border-slate-700 shadow-sm flex items-center justify-between">
+          <div>
+            <p className="text-[11px] font-extrabold uppercase tracking-wider text-slate-400">Open</p>
+            <p className="text-3xl font-black text-rose-500 mt-1">{openCount}</p>
+          </div>
+          <div className="w-11 h-11 rounded-xl bg-rose-50 dark:bg-rose-900/30 text-rose-500 flex items-center justify-center">
+            <AlertCircle size={20} />
+          </div>
+        </div>
+
+        <div className="bg-white dark:bg-slate-800 p-5 rounded-2xl border border-slate-200 dark:border-slate-700 shadow-sm flex items-center justify-between">
+          <div>
+            <p className="text-[11px] font-extrabold uppercase tracking-wider text-slate-400">Proses</p>
+            <p className="text-3xl font-black text-amber-500 mt-1">{prosesCount}</p>
+          </div>
+          <div className="w-11 h-11 rounded-xl bg-amber-50 dark:bg-amber-900/30 text-amber-500 flex items-center justify-center">
+            <Clock size={20} />
+          </div>
+        </div>
+
+        <div className="bg-white dark:bg-slate-800 p-5 rounded-2xl border border-slate-200 dark:border-slate-700 shadow-sm flex items-center justify-between">
+          <div>
+            <p className="text-[11px] font-extrabold uppercase tracking-wider text-slate-400">Close</p>
+            <p className="text-3xl font-black text-emerald-500 mt-1">{closeCount}</p>
+          </div>
+          <div className="w-11 h-11 rounded-xl bg-emerald-50 dark:bg-emerald-900/30 text-emerald-500 flex items-center justify-center">
+            <CheckCircle size={20} />
+          </div>
+        </div>
+
+        <div className="bg-white dark:bg-slate-800 p-5 rounded-2xl border border-rose-200 dark:border-rose-900/60 shadow-sm flex items-center justify-between">
+          <div>
+            <p className="text-[11px] font-extrabold uppercase tracking-wider text-rose-500">Hard (NCR)</p>
+            <p className="text-3xl font-black text-rose-600 mt-1">{ncrCount}</p>
+          </div>
+          <div className="w-11 h-11 rounded-xl bg-rose-100 dark:bg-rose-900/50 text-rose-600 flex items-center justify-center">
+            <Wrench size={20} />
+          </div>
+        </div>
       </div>
 
-      {/* Severity Summary */}
-      <div className={`grid ${isExportingPDF ? 'grid-cols-3 gap-3' : 'grid-cols-1 md:grid-cols-3 gap-5'}`}>
-        <div className={`bg-white dark:bg-slate-800 ${isExportingPDF ? 'px-4 py-2 rounded-xl border border-slate-300' : 'p-5 rounded-2xl border border-slate-200 dark:border-slate-700'} flex items-center justify-between`}>
-          <div>
-            <span className="text-[11px] font-bold uppercase text-blue-600">Kategori Minor</span>
-            <p className={`${isExportingPDF ? 'text-lg' : 'text-2xl'} font-black`}>{categories['Minor'] || 0}</p>
-          </div>
-          <span className="px-3 py-1 rounded-full text-xs font-bold bg-blue-50 text-blue-600">Minor</span>
-        </div>
-        <div className={`bg-white dark:bg-slate-800 ${isExportingPDF ? 'px-4 py-2 rounded-xl border border-slate-300' : 'p-5 rounded-2xl border border-slate-200 dark:border-slate-700'} flex items-center justify-between`}>
-          <div>
-            <span className="text-[11px] font-bold uppercase text-amber-600">Kategori Major</span>
-            <p className={`${isExportingPDF ? 'text-lg' : 'text-2xl'} font-black`}>{categories['Major'] || 0}</p>
-          </div>
-          <span className="px-3 py-1 rounded-full text-xs font-bold bg-amber-50 text-amber-600">Major</span>
-        </div>
-        <div className={`bg-white dark:bg-slate-800 ${isExportingPDF ? 'px-4 py-2 rounded-xl border border-slate-300' : 'p-5 rounded-2xl border border-slate-200 dark:border-slate-700'} flex items-center justify-between`}>
-          <div>
-            <span className="text-[11px] font-bold uppercase text-rose-600">Hard (NCR)</span>
-            <p className={`${isExportingPDF ? 'text-lg' : 'text-2xl'} font-black`}>{categories['Hard (NCR)'] || 0}</p>
-          </div>
-          <span className="px-3 py-1 rounded-full text-xs font-bold bg-rose-50 text-rose-600">NCR</span>
-        </div>
-      </div>
-
-      {/* Charts Grid */}
-      <div className={`grid ${isExportingPDF ? 'grid-cols-2 gap-3' : 'grid-cols-1 lg:grid-cols-2 gap-6'}`}>
-        <div className={`bg-white dark:bg-slate-800 ${isExportingPDF ? 'p-3 rounded-xl border border-slate-300' : 'p-6 rounded-[2rem] border border-slate-200 dark:border-slate-700 shadow-sm'}`}>
-          <h3 className={`${isExportingPDF ? 'text-xs mb-1' : 'text-base mb-4'} font-black text-slate-800 dark:text-white`}>Status Penyelesaian Defect</h3>
-          <div className={isExportingPDF ? 'h-44' : 'h-64'}>
-            <ResponsiveContainer width="100%" height="100%">
-              <PieChart>
-                <Pie data={statusChartData} dataKey="value" nameKey="name" cx="50%" cy="50%" innerRadius={isExportingPDF ? 35 : 55} outerRadius={isExportingPDF ? 58 : 85} paddingAngle={4} isAnimationActive={!isExportingPDF}>
-                  {statusChartData.map((entry, index) => (
-                    <Cell key={`cell-${index}`} fill={entry.color} />
-                  ))}
-                </Pie>
-                <RechartsTooltip />
-                <Legend wrapperStyle={{ fontSize: isExportingPDF ? '10px' : '12px' }} />
-              </PieChart>
-            </ResponsiveContainer>
+      {/* Charts */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <div className="bg-white dark:bg-slate-800 p-6 rounded-[2rem] border border-slate-200 dark:border-slate-700 shadow-sm">
+          <h3 className="text-base font-black text-slate-800 dark:text-white mb-4">Distribusi Status Temuan</h3>
+          <div className="h-72 w-full">
+            {statusChartData.length > 0 ? (
+              <ResponsiveContainer width="100%" height="100%">
+                <PieChart>
+                  <Pie
+                    data={statusChartData}
+                    dataKey="value"
+                    nameKey="name"
+                    cx="50%"
+                    cy="50%"
+                    innerRadius={55}
+                    outerRadius={95}
+                    paddingAngle={4}
+                  >
+                    {statusChartData.map((entry, idx) => (
+                      <Cell key={idx} fill={entry.color} />
+                    ))}
+                  </Pie>
+                  <RechartsTooltip />
+                  <Legend />
+                </PieChart>
+              </ResponsiveContainer>
+            ) : (
+              <div className="h-full flex items-center justify-center text-xs font-bold text-slate-400">
+                Belum ada data temuan.
+              </div>
+            )}
           </div>
         </div>
 
-        <div className={`bg-white dark:bg-slate-800 ${isExportingPDF ? 'p-3 rounded-xl border border-slate-300' : 'p-6 rounded-[2rem] border border-slate-200 dark:border-slate-700 shadow-sm'}`}>
-          <h3 className={`${isExportingPDF ? 'text-xs mb-1' : 'text-base mb-4'} font-black text-slate-800 dark:text-white`}>Kepatuhan Target SLA</h3>
-          <div className={isExportingPDF ? 'h-44' : 'h-64'}>
-            <ResponsiveContainer width="100%" height="100%">
-              <PieChart>
-                <Pie data={slaChartData} dataKey="value" nameKey="name" cx="50%" cy="50%" innerRadius={isExportingPDF ? 35 : 55} outerRadius={isExportingPDF ? 58 : 85} paddingAngle={4} isAnimationActive={!isExportingPDF}>
-                  {slaChartData.map((entry, index) => (
-                    <Cell key={`cell-${index}`} fill={entry.color} />
-                  ))}
-                </Pie>
-                <RechartsTooltip />
-                <Legend wrapperStyle={{ fontSize: isExportingPDF ? '10px' : '12px' }} />
-              </PieChart>
-            </ResponsiveContainer>
-          </div>
-        </div>
-
-        <div className={`bg-white dark:bg-slate-800 ${isExportingPDF ? 'p-3 rounded-xl border border-slate-300' : 'p-6 rounded-[2rem] border border-slate-200 dark:border-slate-700 shadow-sm'}`}>
-          <h3 className={`${isExportingPDF ? 'text-xs mb-1' : 'text-base mb-4'} font-black text-slate-800 dark:text-white`}>Temuan per Disiplin</h3>
-          <div className={isExportingPDF ? 'h-44' : 'h-72'}>
-            <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={discArray}>
-                <CartesianGrid strokeDasharray="3 3" opacity={0.2} />
-                <XAxis dataKey="name" tick={{ fontSize: 10 }} />
-                <YAxis allowDecimals={false} tick={{ fontSize: 10 }} />
-                <RechartsTooltip />
-                <Legend wrapperStyle={{ fontSize: isExportingPDF ? '10px' : '12px' }} />
-                <Bar dataKey="open" name="Open" stackId="a" fill="#f43f5e" isAnimationActive={!isExportingPDF} />
-                <Bar dataKey="in_progress" name="Proses" stackId="a" fill="#f59e0b" isAnimationActive={!isExportingPDF} />
-                <Bar dataKey="close" name="Close" stackId="a" fill="#10b981" isAnimationActive={!isExportingPDF} />
-              </BarChart>
-            </ResponsiveContainer>
-          </div>
-        </div>
-
-        <div className={`bg-white dark:bg-slate-800 ${isExportingPDF ? 'p-3 rounded-xl border border-slate-300' : 'p-6 rounded-[2rem] border border-slate-200 dark:border-slate-700 shadow-sm'}`}>
-          <h3 className={`${isExportingPDF ? 'text-xs mb-1' : 'text-base mb-4'} font-black text-slate-800 dark:text-white`}>SLA per Disiplin</h3>
-          <div className={isExportingPDF ? 'h-44' : 'h-72'}>
-            <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={slaDiscArray}>
-                <CartesianGrid strokeDasharray="3 3" opacity={0.2} />
-                <XAxis dataKey="name" tick={{ fontSize: 10 }} />
-                <YAxis allowDecimals={false} tick={{ fontSize: 10 }} />
-                <RechartsTooltip />
-                <Legend wrapperStyle={{ fontSize: isExportingPDF ? '10px' : '12px' }} />
-                <Bar dataKey="onTime" name="On Time" fill="#10b981" radius={[4, 4, 0, 0]} isAnimationActive={!isExportingPDF} />
-                <Bar dataKey="late" name="Overdue" fill="#f43f5e" radius={[4, 4, 0, 0]} isAnimationActive={!isExportingPDF} />
-              </BarChart>
-            </ResponsiveContainer>
+        <div className="bg-white dark:bg-slate-800 p-6 rounded-[2rem] border border-slate-200 dark:border-slate-700 shadow-sm">
+          <h3 className="text-base font-black text-slate-800 dark:text-white mb-4">Temuan per Disiplin Pekerjaan</h3>
+          <div className="h-72 w-full">
+            {disciplineChartData.length > 0 ? (
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart data={disciplineChartData}>
+                  <CartesianGrid strokeDasharray="3 3" stroke={darkMode ? '#334155' : '#e2e8f0'} />
+                  <XAxis dataKey="name" tick={{ fontSize: 11 }} />
+                  <YAxis allowDecimals={false} tick={{ fontSize: 11 }} />
+                  <RechartsTooltip />
+                  <Legend />
+                  <Bar dataKey="Open" fill="#EF4444" radius={[4, 4, 0, 0]} />
+                  <Bar dataKey="Proses" fill="#F59E0B" radius={[4, 4, 0, 0]} />
+                  <Bar dataKey="Close" fill="#10B981" radius={[4, 4, 0, 0]} />
+                </BarChart>
+              </ResponsiveContainer>
+            ) : (
+              <div className="h-full flex items-center justify-center text-xs font-bold text-slate-400">
+                Belum ada data disiplin.
+              </div>
+            )}
           </div>
         </div>
       </div>
@@ -1270,28 +1599,70 @@ function DocumentFormPreviewModal({ data, db, onClose }) {
 function DataMasterView({ db, setDb, darkMode, currentUser }) {
   const [projectName, setProjectName] = useState('');
   const [projectCode, setProjectCode] = useState('');
+  const [editingProjectId, setEditingProjectId] = useState(null);
+
   const [selectedProjectForBldg, setSelectedProjectForBldg] = useState('');
   const [buildingName, setBuildingName] = useState('');
   const [floorplanFiles, setFloorplanFiles] = useState([]);
   const [editingBuildingId, setEditingBuildingId] = useState(null);
+
+  const [collapsedProjects, setCollapsedProjects] = useState({});
+  const [statusMessage, setStatusMessage] = useState({ type: '', text: '' });
   const [isSaving, setIsSaving] = useState(false);
+
+  const projectFormRef = useRef(null);
+  const buildingFormRef = useRef(null);
+
+  const showFeedback = (type, text) => {
+    setStatusMessage({ type, text });
+    setTimeout(() => {
+      setStatusMessage(prev => (prev.text === text ? { type: '', text: '' } : prev));
+    }, 4000);
+  };
+
+  const handleEditProject = (proj) => {
+    setEditingProjectId(proj.id);
+    setProjectName(proj.project_name || '');
+    setProjectCode(proj.project_code || '');
+    projectFormRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  };
+
+  const handleCancelEditProject = () => {
+    setEditingProjectId(null);
+    setProjectName('');
+    setProjectCode('');
+  };
 
   const handleAddProject = async (e) => {
     e.preventDefault();
     if (!projectName.trim()) return;
     setIsSaving(true);
     try {
-      const res = await fetchSupabase('projects', 'POST', {
+      const payload = {
         project_name: projectName.trim(),
         project_code: projectCode.trim() || `PRJ-${Date.now().toString().slice(-4)}`
-      });
-      if (res && res[0]) {
-        setDb(prev => ({ ...prev, projects: [...(prev.projects || []), res[0]] }));
-        setProjectName('');
-        setProjectCode('');
+      };
+
+      if (editingProjectId) {
+        const res = await fetchSupabase(`projects?id=eq.${editingProjectId}`, 'PATCH', payload);
+        const updatedProject = (res && res[0]) ? res[0] : { id: editingProjectId, ...payload };
+        setDb(prev => ({
+          ...prev,
+          projects: (prev.projects || []).map(p => String(p.id) === String(editingProjectId) ? updatedProject : p)
+        }));
+        handleCancelEditProject();
+        showFeedback('success', 'Data proyek berhasil diperbarui.');
+      } else {
+        const res = await fetchSupabase('projects', 'POST', payload);
+        if (res && res[0]) {
+          setDb(prev => ({ ...prev, projects: [...(prev.projects || []), res[0]] }));
+          setProjectName('');
+          setProjectCode('');
+          showFeedback('success', 'Proyek baru berhasil ditambahkan.');
+        }
       }
     } catch (err) {
-      alert("Gagal menyimpan proyek: " + err.message);
+      showFeedback('error', 'Gagal menyimpan proyek: ' + err.message);
     } finally {
       setIsSaving(false);
     }
@@ -1303,11 +1674,13 @@ function DataMasterView({ db, setDb, darkMode, currentUser }) {
       await fetchSupabase(`projects?id=eq.${id}`, 'DELETE');
       setDb(prev => ({
         ...prev,
-        projects: (prev.projects || []).filter(p => p.id !== id),
-        buildings: (prev.buildings || []).filter(b => b.project_id !== id)
+        projects: (prev.projects || []).filter(p => String(p.id) !== String(id)),
+        buildings: (prev.buildings || []).filter(b => String(b.project_id) !== String(id))
       }));
+      if (String(editingProjectId) === String(id)) handleCancelEditProject();
+      showFeedback('success', 'Proyek dan gedung terkait berhasil dihapus.');
     } catch (err) {
-      alert("Gagal menghapus proyek: " + err.message);
+      showFeedback('error', 'Gagal menghapus proyek: ' + err.message);
     }
   };
 
@@ -1329,7 +1702,16 @@ function DataMasterView({ db, setDb, darkMode, currentUser }) {
     setEditingBuildingId(bldg.id);
     setSelectedProjectForBldg(String(bldg.project_id || ''));
     setBuildingName(bldg.building_name || '');
-    setFloorplanFiles(Array.isArray(bldg.floorplans) ? [...bldg.floorplans] : []);
+    setFloorplanFiles(Array.isArray(bldg.floorplans) ? bldg.floorplans.map(f => ({ ...f })) : []);
+    buildingFormRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  };
+
+  const handleQuickAddBuilding = (projId) => {
+    setEditingBuildingId(null);
+    setSelectedProjectForBldg(String(projId));
+    setBuildingName('');
+    setFloorplanFiles([]);
+    buildingFormRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
   };
 
   const handleCancelEditBuilding = () => {
@@ -1341,6 +1723,10 @@ function DataMasterView({ db, setDb, darkMode, currentUser }) {
 
   const handleRemoveFloorplan = (fpId) => {
     setFloorplanFiles(prev => prev.filter(f => String(f.id) !== String(fpId)));
+  };
+
+  const handleRenameFloorplan = (fpId, newName) => {
+    setFloorplanFiles(prev => prev.map(f => String(f.id) === String(fpId) ? { ...f, name: newName } : f));
   };
 
   const handleAddBuilding = async (e) => {
@@ -1361,20 +1747,19 @@ function DataMasterView({ db, setDb, darkMode, currentUser }) {
           ...prev,
           buildings: (prev.buildings || []).map(b => String(b.id) === String(editingBuildingId) ? updatedBuilding : b)
         }));
-        setEditingBuildingId(null);
-        setSelectedProjectForBldg('');
-        setBuildingName('');
-        setFloorplanFiles([]);
+        handleCancelEditBuilding();
+        showFeedback('success', 'Data gedung & denah berhasil diperbarui.');
       } else {
         const res = await fetchSupabase('buildings', 'POST', payload);
         if (res && res[0]) {
           setDb(prev => ({ ...prev, buildings: [...(prev.buildings || []), res[0]] }));
           setBuildingName('');
           setFloorplanFiles([]);
+          showFeedback('success', 'Gedung & denah baru berhasil ditambahkan.');
         }
       }
     } catch (err) {
-      alert("Gagal menyimpan gedung/area: " + err.message);
+      showFeedback('error', 'Gagal menyimpan gedung/area: ' + err.message);
     } finally {
       setIsSaving(false);
     }
@@ -1385,29 +1770,57 @@ function DataMasterView({ db, setDb, darkMode, currentUser }) {
       await fetchSupabase(`buildings?id=eq.${id}`, 'DELETE');
       setDb(prev => ({
         ...prev,
-        buildings: (prev.buildings || []).filter(b => b.id !== id)
+        buildings: (prev.buildings || []).filter(b => String(b.id) !== String(id))
       }));
       if (String(editingBuildingId) === String(id)) {
         handleCancelEditBuilding();
       }
+      showFeedback('success', 'Gedung berhasil dihapus.');
     } catch (err) {
-      alert("Gagal menghapus gedung: " + err.message);
+      showFeedback('error', 'Gagal menghapus gedung: ' + err.message);
     }
   };
+
+  const toggleProjectCollapse = (projId) => {
+    setCollapsedProjects(prev => ({ ...prev, [projId]: !prev[projId] }));
+  };
+
+  const projectIds = new Set((db.projects || []).map(p => String(p.id)));
+  const orphanBuildings = (db.buildings || []).filter(b => !projectIds.has(String(b.project_id)));
 
   return (
     <div className="space-y-6">
       <div className="bg-white dark:bg-slate-800 p-6 rounded-[2rem] border border-slate-200 dark:border-slate-700 shadow-sm">
         <h2 className="text-2xl font-black text-slate-800 dark:text-white">Master Data: Project & Buildings</h2>
-        <p className="text-xs font-medium text-slate-500 mt-1">Kelola daftar proyek, gedung/zona, serta unggah atau edit gambar denah (floorplan) untuk penitikan defect.</p>
+        <p className="text-xs font-medium text-slate-500 mt-1">Kelola struktur proyek, gedung/zona, serta unggah atau edit seluruh data proyek dan denah (floorplan).</p>
       </div>
 
+      {statusMessage.text && (
+        <div className={`px-4 py-3 rounded-2xl border text-xs font-bold flex items-center gap-2 ${
+          statusMessage.type === 'error'
+            ? 'bg-rose-50 dark:bg-rose-900/30 border-rose-200 dark:border-rose-800 text-rose-600 dark:text-rose-300'
+            : 'bg-emerald-50 dark:bg-emerald-900/30 border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300'
+        }`}>
+          {statusMessage.type === 'error' ? <AlertCircle size={16} /> : <CheckCircle size={16} />}
+          <span>{statusMessage.text}</span>
+        </div>
+      )}
+
+      {/* Bagian Form Input & Edit */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        {/* Form Tambah Proyek */}
-        <div className="bg-white dark:bg-slate-800 p-6 rounded-[2rem] border border-slate-200 dark:border-slate-700 shadow-sm space-y-5">
-          <h3 className="text-lg font-black text-slate-800 dark:text-white flex items-center gap-2">
-            <Building size={18} className="text-[#0F4C81]"/> Tambah Proyek Baru
-          </h3>
+        {/* Form Tambah / Edit Proyek */}
+        <div ref={projectFormRef} className="bg-white dark:bg-slate-800 p-6 rounded-[2rem] border border-slate-200 dark:border-slate-700 shadow-sm space-y-5">
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-lg font-black text-slate-800 dark:text-white flex items-center gap-2">
+              <Building size={18} className="text-[#0F4C81]"/>
+              {editingProjectId ? 'Edit Data Proyek' : 'Tambah Proyek Baru'}
+            </h3>
+            {editingProjectId && (
+              <span className="px-2.5 py-1 rounded-full text-[10px] font-extrabold uppercase bg-amber-100 text-amber-700 dark:bg-amber-900/40 dark:text-amber-300">
+                Mode Edit
+              </span>
+            )}
+          </div>
           <form onSubmit={handleAddProject} className="space-y-4">
             <div>
               <label className="block text-xs font-bold uppercase text-slate-500 mb-1">Nama Proyek *</label>
@@ -1417,30 +1830,26 @@ function DataMasterView({ db, setDb, darkMode, currentUser }) {
               <label className="block text-xs font-bold uppercase text-slate-500 mb-1">Kode Proyek (Opsional)</label>
               <input type="text" value={projectCode} onChange={e => setProjectCode(e.target.value)} placeholder="Contoh: PRJ-2026" className={`w-full p-3 rounded-xl border-2 text-sm font-medium outline-none ${darkMode ? 'bg-slate-900 border-slate-700 text-white' : 'bg-slate-50 border-slate-200'}`} />
             </div>
-            <button type="submit" disabled={isSaving} className="w-full py-3 bg-[#0F4C81] hover:bg-blue-800 text-white rounded-xl font-bold text-sm flex items-center justify-center gap-2 transition-all">
-              <Plus size={16}/> Simpan Proyek
-            </button>
+            <div className="flex gap-2">
+              {editingProjectId && (
+                <button
+                  type="button"
+                  onClick={handleCancelEditProject}
+                  disabled={isSaving}
+                  className="px-4 py-3 bg-slate-100 hover:bg-slate-200 dark:bg-slate-700 dark:hover:bg-slate-600 text-slate-700 dark:text-white rounded-xl font-bold text-sm transition-all"
+                >
+                  Batal
+                </button>
+              )}
+              <button type="submit" disabled={isSaving} className={`flex-1 py-3 ${editingProjectId ? 'bg-amber-600 hover:bg-amber-700' : 'bg-[#0F4C81] hover:bg-blue-800'} text-white rounded-xl font-bold text-sm flex items-center justify-center gap-2 transition-all`}>
+                {editingProjectId ? <><Save size={16}/> Update Proyek</> : <><Plus size={16}/> Simpan Proyek</>}
+              </button>
+            </div>
           </form>
-
-          <div className="pt-4 border-t border-slate-100 dark:border-slate-700 space-y-2 max-h-64 overflow-y-auto">
-            {(db.projects || []).map(p => (
-              <div key={p.id} className="flex items-center justify-between p-3 rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-700">
-                <div>
-                  <p className="text-sm font-bold text-slate-800 dark:text-white">{p.project_name}</p>
-                  <p className="text-[11px] font-semibold text-slate-400">{p.project_code}</p>
-                </div>
-                {currentUser?.role === 'Admin' && (
-                  <button type="button" onClick={() => handleDeleteProject(p.id)} title="Hapus Proyek" className="p-2 text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-900/30 rounded-lg transition-colors">
-                    <Trash2 size={16}/>
-                  </button>
-                )}
-              </div>
-            ))}
-          </div>
         </div>
 
         {/* Form Tambah / Edit Building & Floorplan */}
-        <div className="bg-white dark:bg-slate-800 p-6 rounded-[2rem] border border-slate-200 dark:border-slate-700 shadow-sm space-y-5">
+        <div ref={buildingFormRef} className="bg-white dark:bg-slate-800 p-6 rounded-[2rem] border border-slate-200 dark:border-slate-700 shadow-sm space-y-5">
           <div className="flex items-center justify-between gap-2">
             <h3 className="text-lg font-black text-slate-800 dark:text-white flex items-center gap-2">
               <MapPin size={18} className="text-[#0F4C81]"/>
@@ -1472,14 +1881,20 @@ function DataMasterView({ db, setDb, darkMode, currentUser }) {
               </label>
 
               {floorplanFiles.length > 0 && (
-                <div className="mt-3 space-y-2 max-h-40 overflow-y-auto">
+                <div className="mt-3 space-y-2 max-h-44 overflow-y-auto pr-1">
                   {floorplanFiles.map((fp, idx) => (
                     <div key={fp.id || idx} className="flex items-center justify-between gap-2 p-2 rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-700">
-                      <div className="flex items-center gap-2.5 min-w-0">
+                      <div className="flex items-center gap-2.5 flex-1 min-w-0">
                         {fp.image && (
                           <img src={fp.image} alt={fp.name} className="w-10 h-10 rounded-lg object-cover border border-slate-200 dark:border-slate-700 shrink-0 bg-white" />
                         )}
-                        <span className="text-xs font-semibold text-slate-700 dark:text-slate-200 truncate">{fp.name || `Denah ${idx + 1}`}</span>
+                        <input
+                          type="text"
+                          value={fp.name || ''}
+                          onChange={e => handleRenameFloorplan(fp.id, e.target.value)}
+                          placeholder={`Nama Denah ${idx + 1}`}
+                          className={`flex-1 min-w-0 px-2.5 py-1.5 rounded-lg border text-xs font-semibold outline-none ${darkMode ? 'bg-slate-800 border-slate-600 text-slate-100' : 'bg-white border-slate-200 text-slate-700'}`}
+                        />
                       </div>
                       <button
                         type="button"
@@ -1510,35 +1925,212 @@ function DataMasterView({ db, setDb, darkMode, currentUser }) {
               </button>
             </div>
           </form>
+        </div>
+      </div>
 
-          <div className="pt-4 border-t border-slate-100 dark:border-slate-700 space-y-2 max-h-64 overflow-y-auto">
-            {(db.buildings || []).map(b => {
-              const proj = (db.projects || []).find(p => p.id === b.project_id);
-              const isEditingThis = String(editingBuildingId) === String(b.id);
+      {/* Daftar Struktural Proyek & Gedung */}
+      <div className="bg-white dark:bg-slate-800 p-6 rounded-[2rem] border border-slate-200 dark:border-slate-700 shadow-sm space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b border-slate-100 dark:border-slate-700">
+          <div>
+            <h3 className="text-lg font-black text-slate-800 dark:text-white flex items-center gap-2">
+              <Database size={18} className="text-[#0F4C81]"/> Struktur Proyek & Daftar Gedung
+            </h3>
+            <p className="text-xs font-medium text-slate-500 mt-0.5">
+              Menampilkan {(db.projects || []).length} Proyek dan {(db.buildings || []).length} Gedung/Object secara hierarkis.
+            </p>
+          </div>
+        </div>
+
+        {(db.projects || []).length === 0 ? (
+          <div className="p-8 text-center rounded-2xl border-2 border-dashed border-slate-200 dark:border-slate-700 text-sm font-bold text-slate-400">
+            Belum ada data proyek. Tambahkan proyek baru melalui form di atas.
+          </div>
+        ) : (
+          <div className="space-y-4">
+            {(db.projects || []).map((proj, projIdx) => {
+              const projBuildings = (db.buildings || []).filter(b => String(b.project_id) === String(proj.id));
+              const totalDenah = projBuildings.reduce((acc, b) => acc + ((b.floorplans || []).length), 0);
+              const isCollapsed = !!collapsedProjects[proj.id];
+              const isEditingProj = String(editingProjectId) === String(proj.id);
+
               return (
-                <div key={b.id} className={`flex items-center justify-between p-3 rounded-xl border transition-colors ${isEditingThis ? 'bg-amber-50/70 dark:bg-amber-900/20 border-amber-300 dark:border-amber-700' : 'bg-slate-50 dark:bg-slate-900/60 border-slate-200 dark:border-slate-700'}`}>
-                  <div>
-                    <p className="text-sm font-bold text-slate-800 dark:text-white">{b.building_name}</p>
-                    <p className="text-[11px] font-semibold text-slate-400">{proj?.project_name || 'Unknown Project'} • {(b.floorplans || []).length} Denah</p>
-                  </div>
-                  <div className="flex items-center gap-1">
+                <div
+                  key={proj.id}
+                  className={`rounded-2xl border overflow-hidden transition-all ${
+                    isEditingProj
+                      ? 'border-amber-400 dark:border-amber-600 ring-2 ring-amber-200/60 dark:ring-amber-900/40'
+                      : 'border-slate-200 dark:border-slate-700'
+                  }`}
+                >
+                  {/* Header Proyek */}
+                  <div className={`px-4 py-3.5 flex flex-wrap items-center justify-between gap-3 ${
+                    darkMode ? 'bg-slate-900/80' : 'bg-gradient-to-r from-[#0F4C81]/10 via-blue-50/70 to-slate-50'
+                  }`}>
                     <button
                       type="button"
-                      onClick={() => handleEditBuilding(b)}
-                      title="Edit Building & Denah"
-                      className="p-2 text-amber-600 hover:bg-amber-50 dark:hover:bg-amber-900/30 rounded-lg transition-colors"
+                      onClick={() => toggleProjectCollapse(proj.id)}
+                      className="flex items-center gap-3 text-left flex-1 min-w-[200px] outline-none"
                     >
-                      <Edit size={16}/>
+                      <span className="w-8 h-8 rounded-xl bg-[#0F4C81] text-white flex items-center justify-center font-black text-xs shrink-0 shadow-xs">
+                        {projIdx + 1}
+                      </span>
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h4 className="text-sm sm:text-base font-black text-slate-800 dark:text-white uppercase tracking-tight">
+                            {proj.project_name}
+                          </h4>
+                          {proj.project_code && (
+                            <span className="px-2 py-0.5 rounded-md text-[10px] font-extrabold bg-white dark:bg-slate-800 text-[#0F4C81] dark:text-blue-300 border border-blue-200 dark:border-slate-600">
+                              {proj.project_code}
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 mt-0.5">
+                          {projBuildings.length} Gedung / Object • {totalDenah} Denah
+                        </p>
+                      </div>
+                      <span className="ml-auto sm:ml-2 text-slate-400">
+                        {isCollapsed ? <ChevronRight size={18}/> : <ChevronDown size={18}/>}
+                      </span>
                     </button>
-                    {currentUser?.role === 'Admin' && (
-                      <button type="button" onClick={() => handleDeleteBuilding(b.id)} title="Hapus Building" className="p-2 text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-900/30 rounded-lg transition-colors"><Trash2 size={16}/></button>
-                    )}
+
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => handleQuickAddBuilding(proj.id)}
+                        title="Tambah Gedung di Proyek ini"
+                        className="px-2.5 py-1.5 rounded-lg bg-[#0F4C81] hover:bg-blue-800 text-white text-[11px] font-bold flex items-center gap-1 transition-colors"
+                      >
+                        <Plus size={13}/> Gedung
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleEditProject(proj)}
+                        title="Edit Data Proyek"
+                        className="px-2.5 py-1.5 rounded-lg bg-amber-50 hover:bg-amber-100 dark:bg-amber-900/30 dark:hover:bg-amber-900/50 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800 text-[11px] font-bold flex items-center gap-1 transition-colors"
+                      >
+                        <Edit size={13}/> Edit
+                      </button>
+                      {currentUser?.role === 'Admin' && (
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteProject(proj.id)}
+                          title="Hapus Proyek"
+                          className="p-1.5 rounded-lg text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-900/30 transition-colors"
+                        >
+                          <Trash2 size={15}/>
+                        </button>
+                      )}
+                    </div>
                   </div>
+
+                  {/* Daftar Gedung di Bawah Proyek */}
+                  {!isCollapsed && (
+                    <div className="p-4 bg-white dark:bg-slate-800/80 border-t border-slate-200/80 dark:border-slate-700">
+                      {projBuildings.length === 0 ? (
+                        <div className="py-4 px-4 rounded-xl bg-slate-50 dark:bg-slate-900/40 border border-dashed border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-400 flex items-center justify-between gap-3">
+                          <span>Belum ada gedung / object pada proyek ini.</span>
+                          <button
+                            type="button"
+                            onClick={() => handleQuickAddBuilding(proj.id)}
+                            className="text-[#0F4C81] dark:text-blue-400 font-bold hover:underline flex items-center gap-1"
+                          >
+                            <Plus size={13}/> Tambah Gedung
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="pl-3 sm:pl-5 border-l-2 border-[#0F4C81]/30 dark:border-blue-500/40 space-y-2.5">
+                          {projBuildings.map((b, bIdx) => {
+                            const isEditingBldg = String(editingBuildingId) === String(b.id);
+                            const fps = Array.isArray(b.floorplans) ? b.floorplans : [];
+
+                            return (
+                              <div
+                                key={b.id}
+                                className={`p-3.5 rounded-xl border transition-all flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                                  isEditingBldg
+                                    ? 'bg-amber-50/70 dark:bg-amber-900/20 border-amber-300 dark:border-amber-700'
+                                    : 'bg-slate-50/80 dark:bg-slate-900/50 border-slate-200 dark:border-slate-700 hover:border-blue-300 dark:hover:border-blue-700'
+                                }`}
+                              >
+                                <div className="space-y-1.5 min-w-0">
+                                  <div className="flex items-center gap-2">
+                                    <span className="w-5 h-5 rounded-md bg-blue-100 dark:bg-blue-900/50 text-[#0F4C81] dark:text-blue-300 text-[10px] font-black flex items-center justify-center shrink-0">
+                                      {bIdx + 1}
+                                    </span>
+                                    <p className="text-sm font-extrabold text-slate-800 dark:text-white truncate">
+                                      {b.building_name}
+                                    </p>
+                                    <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-200/80 dark:bg-slate-700 text-slate-600 dark:text-slate-300 shrink-0">
+                                      {fps.length} Denah
+                                    </span>
+                                  </div>
+                                </div>
+
+                                <div className="flex items-center gap-1.5 shrink-0 self-end sm:self-center">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleEditBuilding(b)}
+                                    title="Edit Building & Denah"
+                                    className="px-2.5 py-1.5 rounded-lg bg-amber-50 hover:bg-amber-100 dark:bg-amber-900/30 dark:hover:bg-amber-900/50 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800 text-[11px] font-bold flex items-center gap-1 transition-colors"
+                                  >
+                                    <Edit size={13}/> Edit
+                                  </button>
+                                  {currentUser?.role === 'Admin' && (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleDeleteBuilding(b.id)}
+                                      title="Hapus Building"
+                                      className="p-1.5 rounded-lg text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-900/30 transition-colors"
+                                    >
+                                      <Trash2 size={15}/>
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               );
             })}
+
+            {orphanBuildings.length > 0 && (
+              <div className="rounded-2xl border border-amber-200 dark:border-amber-800 overflow-hidden">
+                <div className="px-4 py-3 bg-amber-50 dark:bg-amber-950/40 text-xs font-extrabold uppercase text-amber-700 dark:text-amber-300">
+                  Gedung Tanpa Proyek Terhubung ({orphanBuildings.length})
+                </div>
+                <div className="p-4 space-y-2 bg-white dark:bg-slate-800">
+                  {orphanBuildings.map(b => (
+                    <div key={b.id} className="flex items-center justify-between p-3 rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-700">
+                      <div>
+                        <p className="text-sm font-bold text-slate-800 dark:text-white">{b.building_name}</p>
+                        <p className="text-[11px] font-semibold text-slate-400">{(b.floorplans || []).length} Denah</p>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => handleEditBuilding(b)}
+                          className="px-2.5 py-1.5 rounded-lg bg-amber-50 hover:bg-amber-100 text-amber-700 border border-amber-200 text-[11px] font-bold flex items-center gap-1"
+                        >
+                          <Edit size={13}/> Edit
+                        </button>
+                        {currentUser?.role === 'Admin' && (
+                          <button type="button" onClick={() => handleDeleteBuilding(b.id)} className="p-1.5 text-rose-500 hover:bg-rose-50 rounded-lg">
+                            <Trash2 size={15}/>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
-        </div>
+        )}
       </div>
     </div>
   );
